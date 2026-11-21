@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use shared::{DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag};
+use shared::{Asset, DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag, TagId};
 use sqlx::{PgPool, Row};
 
 use super::{MetadataStore, StorageError, TimeSeriesStore};
@@ -30,6 +30,30 @@ impl TimescaleStore {
             .await
             .map_err(|e| StorageError::Backend(format!("failed to run migrations: {e}")))
     }
+}
+
+fn map_write_err(context: &str, err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(db_err) = &err {
+        match db_err.code().as_deref() {
+            Some("23505") => {
+                return StorageError::Conflict(format!("{context}: {}", db_err.message()));
+            }
+            Some("23503") => {
+                return StorageError::InvalidInput(format!("{context}: {}", db_err.message()));
+            }
+            _ => {}
+        }
+    }
+    StorageError::Backend(format!("{context}: {err}"))
+}
+
+fn map_delete_err(context: &str, err: sqlx::Error) -> StorageError {
+    if let sqlx::Error::Database(db_err) = &err {
+        if db_err.code().as_deref() == Some("23503") {
+            return StorageError::Conflict(format!("{context}: {}", db_err.message()));
+        }
+    }
+    StorageError::Backend(format!("{context}: {err}"))
 }
 
 fn quality_to_str(q: QualityCode) -> &'static str {
@@ -87,6 +111,72 @@ fn str_to_interpolation(s: &str) -> Result<InterpolationMode, StorageError> {
             "unknown interpolation_mode in database: {other}"
         ))),
     }
+}
+
+fn row_to_sample(row: &sqlx::postgres::PgRow) -> Result<Sample, StorageError> {
+    let value_type: String = row.get("value_type");
+    let value = match value_type.as_str() {
+        "float" => SampleValue::Float(
+            row.get::<Option<f64>, _>("value_float")
+                .ok_or_else(|| StorageError::Backend("missing value_float for float sample".into()))?,
+        ),
+        "integer" => SampleValue::Integer(
+            row.get::<Option<i64>, _>("value_int")
+                .ok_or_else(|| StorageError::Backend("missing value_int for integer sample".into()))?,
+        ),
+        "boolean" => SampleValue::Boolean(
+            row.get::<Option<bool>, _>("value_bool")
+                .ok_or_else(|| StorageError::Backend("missing value_bool for boolean sample".into()))?,
+        ),
+        "string" => SampleValue::String(
+            row.get::<Option<String>, _>("value_string")
+                .ok_or_else(|| StorageError::Backend("missing value_string for string sample".into()))?,
+        ),
+        other => {
+            return Err(StorageError::Backend(format!(
+                "unknown value_type in database: {other}"
+            )))
+        }
+    };
+
+    let quality_str: String = row.get("quality_code");
+    let raw_status: Option<i64> = row.get("raw_status_code");
+
+    Ok(Sample {
+        tag_id: row.get("tag_id"),
+        timestamp: row.get("timestamp"),
+        value,
+        quality_code: str_to_quality(&quality_str)?,
+        raw_status_code: raw_status.map(|v| v as u32),
+    })
+}
+
+fn row_to_asset(row: &sqlx::postgres::PgRow) -> Asset {
+    Asset {
+        id: row.get("id"),
+        name: row.get("name"),
+        parent_id: row.get("parent_id"),
+        asset_path: row.get("asset_path"),
+    }
+}
+
+fn row_to_tag(row: &sqlx::postgres::PgRow) -> Result<Tag, StorageError> {
+    let data_type: String = row.get("data_type");
+    let interpolation_mode: String = row.get("interpolation_mode");
+    let heartbeat_interval_ms: i64 = row.get("heartbeat_interval_ms");
+
+    Ok(Tag {
+        id: row.get("id"),
+        name: row.get("name"),
+        asset_id: row.get("asset_id"),
+        asset_path: row.get("asset_path"),
+        engineering_unit: row.get("engineering_unit"),
+        data_type: str_to_data_type(&data_type)?,
+        interpolation_mode: str_to_interpolation(&interpolation_mode)?,
+        deadband: row.get("deadband"),
+        heartbeat_interval_ms: heartbeat_interval_ms.max(0) as u64,
+        source_address: row.get("source_address"),
+    })
 }
 
 #[async_trait]
@@ -236,77 +326,176 @@ impl TimeSeriesStore for TimescaleStore {
         .await
         .map_err(|e| StorageError::Backend(format!("failed to query samples: {e}")))?;
 
-        let mut samples = Vec::with_capacity(rows.len());
-        for row in rows {
-            let value_type: String = row.get("value_type");
-            let value = match value_type.as_str() {
-                "float" => SampleValue::Float(row.get::<Option<f64>, _>("value_float").ok_or_else(
-                    || StorageError::Backend("missing value_float for float sample".into()),
-                )?),
-                "integer" => {
-                    SampleValue::Integer(row.get::<Option<i64>, _>("value_int").ok_or_else(
-                        || StorageError::Backend("missing value_int for integer sample".into()),
-                    )?)
-                }
-                "boolean" => {
-                    SampleValue::Boolean(row.get::<Option<bool>, _>("value_bool").ok_or_else(
-                        || StorageError::Backend("missing value_bool for boolean sample".into()),
-                    )?)
-                }
-                "string" => {
-                    SampleValue::String(row.get::<Option<String>, _>("value_string").ok_or_else(
-                        || StorageError::Backend("missing value_string for string sample".into()),
-                    )?)
-                }
-                other => {
-                    return Err(StorageError::Backend(format!(
-                        "unknown value_type in database: {other}"
-                    )))
-                }
-            };
+        rows.iter().map(row_to_sample).collect()
+    }
 
-            let quality_str: String = row.get("quality_code");
-            let raw_status: Option<i64> = row.get("raw_status_code");
-
-            samples.push(Sample {
-                tag_id: row.get("tag_id"),
-                timestamp: row.get("timestamp"),
-                value,
-                quality_code: str_to_quality(&quality_str)?,
-                raw_status_code: raw_status.map(|v| v as u32),
-            });
+    async fn query_latest_samples(
+        &self,
+        tag_ids: &[TagId],
+    ) -> Result<HashMap<TagId, Sample>, StorageError> {
+        if tag_ids.is_empty() {
+            return Ok(HashMap::new());
         }
 
-        Ok(samples)
+        let rows = sqlx::query(
+            r#"
+            SELECT DISTINCT ON (tag_id)
+                tag_id,
+                timestamp,
+                value_type,
+                value_float,
+                value_int,
+                value_bool,
+                value_string,
+                quality_code,
+                raw_status_code
+            FROM samples
+            WHERE tag_id = ANY($1::text[])
+            ORDER BY tag_id, timestamp DESC
+            "#,
+        )
+        .bind(tag_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to query latest samples: {e}")))?;
+
+        let mut latest = HashMap::with_capacity(rows.len());
+        for row in &rows {
+            let sample = row_to_sample(row)?;
+            latest.insert(sample.tag_id.clone(), sample);
+        }
+        Ok(latest)
     }
-}
-
-fn row_to_tag(row: &sqlx::postgres::PgRow) -> Result<Tag, StorageError> {
-    let data_type: String = row.get("data_type");
-    let interpolation_mode: String = row.get("interpolation_mode");
-    let heartbeat_interval_ms: i64 = row.get("heartbeat_interval_ms");
-
-    Ok(Tag {
-        id: row.get("id"),
-        name: row.get("name"),
-        asset_path: row.get("asset_path"),
-        engineering_unit: row.get("engineering_unit"),
-        data_type: str_to_data_type(&data_type)?,
-        interpolation_mode: str_to_interpolation(&interpolation_mode)?,
-        deadband: row.get("deadband"),
-        heartbeat_interval_ms: heartbeat_interval_ms.max(0) as u64,
-        source_address: row.get("source_address"),
-    })
 }
 
 #[async_trait]
 impl MetadataStore for TimescaleStore {
+    async fn create_asset(&self, asset: &Asset) -> Result<Asset, StorageError> {
+        if asset.parent_id.as_deref() == Some(asset.id.as_str()) {
+            return Err(StorageError::InvalidInput(
+                "asset cannot be its own parent".to_string(),
+            ));
+        }
+
+        let row = sqlx::query(
+            r#"
+            INSERT INTO assets (id, name, parent_id, asset_path)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, name, parent_id, asset_path
+            "#,
+        )
+        .bind(&asset.id)
+        .bind(&asset.name)
+        .bind(&asset.parent_id)
+        .bind(&asset.asset_path)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| map_write_err("failed to create asset", e))?;
+
+        Ok(row_to_asset(&row))
+    }
+
+    async fn get_asset(&self, asset_id: &str) -> Result<Option<Asset>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT id, name, parent_id, asset_path
+            FROM assets
+            WHERE id = $1
+            "#,
+        )
+        .bind(asset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to fetch asset: {e}")))?;
+
+        Ok(row.as_ref().map(row_to_asset))
+    }
+
+    async fn list_assets(&self) -> Result<Vec<Asset>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, name, parent_id, asset_path
+            FROM assets
+            ORDER BY asset_path ASC, id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to list assets: {e}")))?;
+
+        Ok(rows.iter().map(row_to_asset).collect())
+    }
+
+    async fn update_asset(&self, asset: &Asset) -> Result<Asset, StorageError> {
+        if let Some(parent_id) = asset.parent_id.as_deref() {
+            if parent_id == asset.id {
+                return Err(StorageError::InvalidInput(
+                    "asset cannot be its own parent".to_string(),
+                ));
+            }
+            let creates_cycle: bool = sqlx::query_scalar(
+                r#"
+                WITH RECURSIVE ancestors AS (
+                    SELECT id, parent_id FROM assets WHERE id = $1
+                    UNION ALL
+                    SELECT a.id, a.parent_id
+                    FROM assets a
+                    INNER JOIN ancestors anc ON a.id = anc.parent_id
+                )
+                SELECT EXISTS(SELECT 1 FROM ancestors WHERE id = $2)
+                "#,
+            )
+            .bind(parent_id)
+            .bind(&asset.id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| StorageError::Backend(format!("failed to validate asset hierarchy: {e}")))?;
+
+            if creates_cycle {
+                return Err(StorageError::InvalidInput(
+                    "cannot set parent_id to self or a descendant asset".to_string(),
+                ));
+            }
+        }
+
+        let row = sqlx::query(
+            r#"
+            UPDATE assets
+            SET name = $2, parent_id = $3, asset_path = $4
+            WHERE id = $1
+            RETURNING id, name, parent_id, asset_path
+            "#,
+        )
+        .bind(&asset.id)
+        .bind(&asset.name)
+        .bind(&asset.parent_id)
+        .bind(&asset.asset_path)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| map_write_err("failed to update asset", e))?;
+
+        row.as_ref()
+            .map(row_to_asset)
+            .ok_or_else(|| StorageError::NotFound(format!("asset '{}' not found", asset.id)))
+    }
+
+    async fn delete_asset(&self, asset_id: &str) -> Result<bool, StorageError> {
+        let result = sqlx::query("DELETE FROM assets WHERE id = $1")
+            .bind(asset_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| map_delete_err("failed to delete asset", e))?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn upsert_tag(&self, tag: &Tag) -> Result<Tag, StorageError> {
         let row = sqlx::query(
             r#"
             INSERT INTO tags (
                 id,
                 name,
+                asset_id,
                 asset_path,
                 engineering_unit,
                 data_type,
@@ -315,9 +504,10 @@ impl MetadataStore for TimescaleStore {
                 heartbeat_interval_ms,
                 source_address
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
             ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name,
+                asset_id = EXCLUDED.asset_id,
                 asset_path = EXCLUDED.asset_path,
                 engineering_unit = EXCLUDED.engineering_unit,
                 data_type = EXCLUDED.data_type,
@@ -326,12 +516,13 @@ impl MetadataStore for TimescaleStore {
                 heartbeat_interval_ms = EXCLUDED.heartbeat_interval_ms,
                 source_address = EXCLUDED.source_address
             RETURNING
-                id, name, asset_path, engineering_unit, data_type,
+                id, name, asset_id, asset_path, engineering_unit, data_type,
                 interpolation_mode, deadband, heartbeat_interval_ms, source_address
             "#,
         )
         .bind(&tag.id)
         .bind(&tag.name)
+        .bind(&tag.asset_id)
         .bind(&tag.asset_path)
         .bind(&tag.engineering_unit)
         .bind(data_type_to_str(tag.data_type))
@@ -341,7 +532,7 @@ impl MetadataStore for TimescaleStore {
         .bind(&tag.source_address)
         .fetch_one(&self.pool)
         .await
-        .map_err(|e| StorageError::Backend(format!("failed to upsert tag: {e}")))?;
+        .map_err(|e| map_write_err("failed to upsert tag", e))?;
 
         row_to_tag(&row)
     }
@@ -350,7 +541,7 @@ impl MetadataStore for TimescaleStore {
         let row = sqlx::query(
             r#"
             SELECT
-                id, name, asset_path, engineering_unit, data_type,
+                id, name, asset_id, asset_path, engineering_unit, data_type,
                 interpolation_mode, deadband, heartbeat_interval_ms, source_address
             FROM tags
             WHERE id = $1
@@ -368,7 +559,7 @@ impl MetadataStore for TimescaleStore {
         let rows = sqlx::query(
             r#"
             SELECT
-                id, name, asset_path, engineering_unit, data_type,
+                id, name, asset_id, asset_path, engineering_unit, data_type,
                 interpolation_mode, deadband, heartbeat_interval_ms, source_address
             FROM tags
             ORDER BY asset_path ASC, id ASC
@@ -379,5 +570,15 @@ impl MetadataStore for TimescaleStore {
         .map_err(|e| StorageError::Backend(format!("failed to list tags: {e}")))?;
 
         rows.iter().map(row_to_tag).collect()
+    }
+
+    async fn delete_tag(&self, tag_id: &str) -> Result<bool, StorageError> {
+        let result = sqlx::query("DELETE FROM tags WHERE id = $1")
+            .bind(tag_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StorageError::Backend(format!("failed to delete tag: {e}")))?;
+
+        Ok(result.rows_affected() > 0)
     }
 }

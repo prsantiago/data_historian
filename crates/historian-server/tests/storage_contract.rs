@@ -1,8 +1,8 @@
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use historian_server::storage::{
-    memory::InMemoryStore, timescale::TimescaleStore, MetadataStore, TimeSeriesStore,
+    memory::InMemoryStore, timescale::TimescaleStore, MetadataStore, StorageError, TimeSeriesStore,
 };
-use shared::{DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag};
+use shared::{Asset, DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag};
 
 fn sample_float(tag_id: &str, ts: DateTime<Utc>, val: f64, quality: QualityCode) -> Sample {
     Sample {
@@ -134,10 +134,190 @@ async fn run_mixed_types_and_quality_contract<S: TimeSeriesStore>(store: &S, tag
     assert_eq!(rows, batch);
 }
 
+async fn run_latest_samples_contract<S: TimeSeriesStore>(
+    store: &S,
+    tag_float: &str,
+    tag_string: &str,
+    tag_empty: &str,
+) {
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 15, 14, 0, 0).unwrap();
+    let batch = vec![
+        Sample {
+            tag_id: tag_float.to_string(),
+            timestamp: t0,
+            value: SampleValue::Float(10.0),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        },
+        Sample {
+            tag_id: tag_float.to_string(),
+            timestamp: t0 + Duration::seconds(15),
+            value: SampleValue::Float(25.5),
+            quality_code: QualityCode::Uncertain,
+            raw_status_code: Some(0x4000_0000),
+        },
+        Sample {
+            tag_id: tag_string.to_string(),
+            timestamp: t0 + Duration::seconds(5),
+            value: SampleValue::String("IDLE".to_string()),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        },
+        Sample {
+            tag_id: tag_string.to_string(),
+            timestamp: t0 + Duration::seconds(20),
+            value: SampleValue::String("RUNNING".to_string()),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        },
+    ];
+    store.ingest_samples(&batch).await.unwrap();
+
+    let latest = store
+        .query_latest_samples(&[
+            tag_float.to_string(),
+            tag_string.to_string(),
+            tag_empty.to_string(),
+        ])
+        .await
+        .unwrap();
+
+    assert_eq!(latest.len(), 2);
+    assert_eq!(
+        latest.get(tag_float).unwrap().value,
+        SampleValue::Float(25.5)
+    );
+    assert_eq!(
+        latest.get(tag_float).unwrap().timestamp,
+        t0 + Duration::seconds(15)
+    );
+    assert_eq!(
+        latest.get(tag_string).unwrap().value,
+        SampleValue::String("RUNNING".to_string())
+    );
+    assert!(!latest.contains_key(tag_empty));
+}
+
+async fn run_metadata_asset_crud_and_integrity_contract<S: MetadataStore>(
+    store: &S,
+    prefix: &str,
+) {
+    let site_id = format!("{prefix}-site");
+    let area_id = format!("{prefix}-area");
+    let machine_id = format!("{prefix}-machine");
+    let dup_id = format!("{prefix}-dup");
+
+    let site = Asset {
+        id: site_id.clone(),
+        name: "Plant Alpha".to_string(),
+        parent_id: None,
+        asset_path: format!("{prefix}/PlantAlpha"),
+    };
+    let area = Asset {
+        id: area_id.clone(),
+        name: "Packaging".to_string(),
+        parent_id: Some(site_id.clone()),
+        asset_path: format!("{prefix}/PlantAlpha/Packaging"),
+    };
+    let machine = Asset {
+        id: machine_id.clone(),
+        name: "Filler 1".to_string(),
+        parent_id: Some(area_id.clone()),
+        asset_path: format!("{prefix}/PlantAlpha/Packaging/Filler1"),
+    };
+
+    assert_eq!(store.create_asset(&site).await.unwrap(), site);
+    assert_eq!(store.create_asset(&area).await.unwrap(), area);
+    assert_eq!(store.create_asset(&machine).await.unwrap(), machine);
+
+    // Get & list
+    assert_eq!(store.get_asset(&machine_id).await.unwrap(), Some(machine.clone()));
+    let all_assets = store.list_assets().await.unwrap();
+    assert!(all_assets.iter().any(|a| a.id == site_id));
+    assert!(all_assets.iter().any(|a| a.id == area_id));
+    assert!(all_assets.iter().any(|a| a.id == machine_id));
+
+    // Duplicate asset_path rejected with Conflict
+    let dup_path_asset = Asset {
+        id: dup_id.clone(),
+        name: "Duplicate".to_string(),
+        parent_id: Some(site_id.clone()),
+        asset_path: area.asset_path.clone(),
+    };
+    assert!(matches!(
+        store.create_asset(&dup_path_asset).await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    // Nonexistent parent_id rejected with InvalidInput
+    let orphan = Asset {
+        id: format!("{prefix}-orphan"),
+        name: "Orphan".to_string(),
+        parent_id: Some("does-not-exist".to_string()),
+        asset_path: format!("{prefix}/Orphan"),
+    };
+    assert!(matches!(
+        store.create_asset(&orphan).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    // Update Asset name and path
+    let mut updated_machine = machine.clone();
+    updated_machine.name = "Filler 1A".to_string();
+    updated_machine.asset_path = format!("{prefix}/PlantAlpha/Packaging/Filler1A");
+    assert_eq!(
+        store.update_asset(&updated_machine).await.unwrap(),
+        updated_machine
+    );
+
+    // Cycle detection: setting site's parent to its descendant machine must fail
+    let mut cyclic_site = site.clone();
+    cyclic_site.parent_id = Some(machine_id.clone());
+    assert!(matches!(
+        store.update_asset(&cyclic_site).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    // Attach a Tag to the leaf Asset
+    let tag_id = format!("{prefix}-temp");
+    let tag = Tag {
+        id: tag_id.clone(),
+        name: "Filler Temp".to_string(),
+        asset_id: Some(machine_id.clone()),
+        asset_path: format!("{prefix}/PlantAlpha/Packaging/Filler1A/Temp"),
+        engineering_unit: "°C".to_string(),
+        data_type: DataType::Float,
+        interpolation_mode: InterpolationMode::Linear,
+        deadband: 0.2,
+        heartbeat_interval_ms: 5_000,
+        source_address: "ns=2;s=Filler1.Temp".to_string(),
+    };
+    store.upsert_tag(&tag).await.unwrap();
+
+    // Deleting a parent Asset with children is rejected
+    assert!(matches!(
+        store.delete_asset(&area_id).await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    // Deleting a leaf Asset succeeds and clears asset_id on attached Tag
+    assert!(store.delete_asset(&machine_id).await.unwrap());
+    assert_eq!(store.get_asset(&machine_id).await.unwrap(), None);
+    let detached_tag = store.get_tag(&tag_id).await.unwrap().unwrap();
+    assert_eq!(detached_tag.asset_id, None);
+
+    // Deleting remaining Assets bottom-up succeeds
+    assert!(store.delete_asset(&area_id).await.unwrap());
+    assert!(store.delete_asset(&site_id).await.unwrap());
+    assert!(!store.delete_asset(&site_id).await.unwrap());
+    assert!(store.delete_tag(&tag_id).await.unwrap());
+}
+
 async fn run_metadata_tag_contract<S: MetadataStore>(store: &S, tag_id: &str) {
     let tag = Tag {
         id: tag_id.to_string(),
         name: "Reactor Temperature".to_string(),
+        asset_id: None,
         asset_path: format!("PlantA/Line1/Reactor/{tag_id}"),
         engineering_unit: "°C".to_string(),
         data_type: DataType::Float,
@@ -155,6 +335,53 @@ async fn run_metadata_tag_contract<S: MetadataStore>(store: &S, tag_id: &str) {
 
     let all = store.list_tags().await.unwrap();
     assert!(all.iter().any(|t| t.id == tag_id));
+
+    // Duplicate Tag asset_path for a different Tag ID must be rejected
+    let dup_tag = Tag {
+        id: format!("{tag_id}-dup"),
+        name: "Duplicate Path Tag".to_string(),
+        asset_id: None,
+        asset_path: tag.asset_path.clone(),
+        engineering_unit: "°C".to_string(),
+        data_type: DataType::Float,
+        interpolation_mode: InterpolationMode::Linear,
+        deadband: 0.0,
+        heartbeat_interval_ms: 0,
+        source_address: "ns=2;s=Reactor.TempDup".to_string(),
+    };
+    assert!(matches!(
+        store.upsert_tag(&dup_tag).await,
+        Err(StorageError::Conflict(_))
+    ));
+
+    // Nonexistent asset_id rejected
+    let bad_asset_tag = Tag {
+        id: format!("{tag_id}-bad-asset"),
+        name: "Bad Asset Tag".to_string(),
+        asset_id: Some("nonexistent-asset".to_string()),
+        asset_path: format!("PlantA/Line1/Reactor/{tag_id}-bad"),
+        engineering_unit: "bar".to_string(),
+        data_type: DataType::Float,
+        interpolation_mode: InterpolationMode::Step,
+        deadband: 0.0,
+        heartbeat_interval_ms: 0,
+        source_address: "ns=2;s=Bad".to_string(),
+    };
+    assert!(matches!(
+        store.upsert_tag(&bad_asset_tag).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    // Update & Delete Tag
+    let mut updated = tag.clone();
+    updated.engineering_unit = "K".to_string();
+    updated.interpolation_mode = InterpolationMode::Step;
+    updated.deadband = 0.5;
+    assert_eq!(store.upsert_tag(&updated).await.unwrap(), updated);
+
+    assert!(store.delete_tag(tag_id).await.unwrap());
+    assert_eq!(store.get_tag(tag_id).await.unwrap(), None);
+    assert!(!store.delete_tag(tag_id).await.unwrap());
 }
 
 #[tokio::test]
@@ -164,6 +391,8 @@ async fn in_memory_storage_contract() {
     run_out_of_order_insertion_contract(&store, "tag-ooo").await;
     run_time_range_and_tag_isolation_contract(&store, "tag-a", "tag-b").await;
     run_mixed_types_and_quality_contract(&store, "tag-mixed").await;
+    run_latest_samples_contract(&store, "tag-latest-f", "tag-latest-s", "tag-latest-empty").await;
+    run_metadata_asset_crud_and_integrity_contract(&store, "mem").await;
     run_metadata_tag_contract(&store, "tag-meta").await;
 }
 
@@ -187,5 +416,13 @@ async fn timescale_storage_contract() {
     )
     .await;
     run_mixed_types_and_quality_contract(&store, &format!("ts-mixed-{run_id}")).await;
+    run_latest_samples_contract(
+        &store,
+        &format!("ts-latest-f-{run_id}"),
+        &format!("ts-latest-s-{run_id}"),
+        &format!("ts-latest-empty-{run_id}"),
+    )
+    .await;
+    run_metadata_asset_crud_and_integrity_contract(&store, &format!("ts-{run_id}")).await;
     run_metadata_tag_contract(&store, &format!("ts-meta-{run_id}")).await;
 }
