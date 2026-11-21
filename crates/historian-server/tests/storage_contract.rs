@@ -479,6 +479,112 @@ async fn run_metadata_tag_contract<S: MetadataStore>(store: &S, tag_id: &str) {
     assert!(!store.delete_tag(tag_id).await.unwrap());
 }
 
+async fn run_downsampling_buckets_contract<S: TimeSeriesStore>(store: &S, tag_id: &str) {
+    // 3-day window at 10-minute cadence = 433 Samples (t0..=t0+72h)
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
+    let total_points = 433usize;
+    let spike_high_idx = 137usize;
+    let spike_low_idx = 289usize;
+    let bad_start_idx = 200usize;
+    let bad_end_idx = 204usize;
+    let uncertain_idx = 350usize;
+
+    let mut batch = Vec::with_capacity(total_points);
+    for i in 0..total_points {
+        let ts = t0 + Duration::minutes((i as i64) * 10);
+        let (val, quality) = if i == spike_high_idx {
+            (985.5, QualityCode::Good)
+        } else if i == spike_low_idx {
+            (-42.0, QualityCode::Good)
+        } else if (bad_start_idx..=bad_end_idx).contains(&i) {
+            let bad_val = if i % 2 == 0 { -99_999.0 } else { 99_999.0 };
+            (bad_val, QualityCode::Bad)
+        } else if i == uncertain_idx {
+            (61.25, QualityCode::Uncertain)
+        } else {
+            // Smooth baseline between 40.0 and 60.0
+            (50.0 + ((i % 20) as f64 - 10.0), QualityCode::Good)
+        };
+        batch.push(sample_float(tag_id, ts, val, quality));
+    }
+    store.ingest_samples(&batch).await.unwrap();
+
+    let end = t0 + Duration::minutes(((total_points - 1) as i64) * 10);
+
+    // 1. max_buckets = 0 rejected as InvalidInput
+    assert!(matches!(
+        store.query_series(tag_id, t0, end, Some(0)).await,
+        Err(StorageError::InvalidInput(_))
+    ));
+
+    // 2. Raw fallback when max_buckets is None
+    let raw_none = store.query_series(tag_id, t0, end, None).await.unwrap();
+    assert!(!raw_none.downsampled);
+    assert_eq!(raw_none.samples.len(), total_points);
+    assert_eq!(raw_none.summary.min, Some(-42.0));
+    assert_eq!(raw_none.summary.max, Some(985.5));
+    assert_eq!(raw_none.summary.bad_count, 5);
+    assert_eq!(raw_none.summary.uncertain_count, 1);
+    assert_eq!(raw_none.summary.good_count, total_points - 6);
+
+    // 3. Raw fallback when raw count fits within threshold (max_buckets = 150 -> threshold 600 >= 433)
+    let raw_under = store.query_series(tag_id, t0, end, Some(150)).await.unwrap();
+    assert!(!raw_under.downsampled);
+    assert_eq!(raw_under.samples.len(), total_points);
+
+    // 4. Downsampled when raw count exceeds threshold (max_buckets = 20 -> threshold 80 < 433)
+    let bucketed = store.query_series(tag_id, t0, end, Some(20)).await.unwrap();
+    assert!(bucketed.downsampled);
+    assert!(
+        bucketed.samples.len() < total_points,
+        "downsampled series ({}) must be smaller than raw ({})",
+        bucketed.samples.len(),
+        total_points
+    );
+    // At most 4 valid + 2 bad boundary points per bucket = 6 * 20 = 120
+    assert!(bucketed.samples.len() <= 120);
+
+    // Strictly ascending timestamps with no duplicates
+    for pair in bucketed.samples.windows(2) {
+        assert!(pair[0].timestamp < pair[1].timestamp);
+    }
+
+    // Brief single-Sample high spike and low dip MUST be preserved at exact timestamps
+    let spike_high_ts = t0 + Duration::minutes((spike_high_idx as i64) * 10);
+    let spike_low_ts = t0 + Duration::minutes((spike_low_idx as i64) * 10);
+    assert!(
+        bucketed
+            .samples
+            .iter()
+            .any(|s| s.timestamp == spike_high_ts && s.value == SampleValue::Float(985.5)),
+        "high spike must be preserved in Downsampling Buckets"
+    );
+    assert!(
+        bucketed
+            .samples
+            .iter()
+            .any(|s| s.timestamp == spike_low_ts && s.value == SampleValue::Float(-42.0)),
+        "low dip must be preserved in Downsampling Buckets"
+    );
+
+    // Bad Quality Code gap markers must be preserved in downsampled samples
+    let bad_start_ts = t0 + Duration::minutes((bad_start_idx as i64) * 10);
+    let bad_end_ts = t0 + Duration::minutes((bad_end_idx as i64) * 10);
+    assert!(
+        bucketed
+            .samples
+            .iter()
+            .any(|s| s.quality_code == QualityCode::Bad
+                && s.timestamp >= bad_start_ts
+                && s.timestamp <= bad_end_ts),
+        "Bad Quality Code gap marker must be preserved in Downsampling Buckets"
+    );
+
+    // Summary and quality_spans must remain exact over the full window
+    assert_eq!(bucketed.summary, raw_none.summary);
+    assert_eq!(bucketed.quality_spans, raw_none.quality_spans);
+}
+
 #[tokio::test]
 async fn in_memory_storage_contract() {
     let store = InMemoryStore::new();
@@ -488,6 +594,7 @@ async fn in_memory_storage_contract() {
     run_mixed_types_and_quality_contract(&store, "tag-mixed").await;
     run_quality_code_fidelity_contract(&store, "tag-qual-trans", "tag-qual-bad").await;
     run_latest_samples_contract(&store, "tag-latest-f", "tag-latest-s", "tag-latest-empty").await;
+    run_downsampling_buckets_contract(&store, "tag-downsample").await;
     run_metadata_asset_crud_and_integrity_contract(&store, "mem").await;
     run_metadata_tag_contract(&store, "tag-meta").await;
 }
@@ -525,6 +632,7 @@ async fn timescale_storage_contract() {
         &format!("ts-latest-empty-{run_id}"),
     )
     .await;
+    run_downsampling_buckets_contract(&store, &format!("ts-downsample-{run_id}")).await;
     run_metadata_asset_crud_and_integrity_contract(&store, &format!("ts-{run_id}")).await;
     run_metadata_tag_contract(&store, &format!("ts-meta-{run_id}")).await;
 }

@@ -72,6 +72,7 @@ export interface QualitySpan {
 export interface TagSeries {
   tag_id: string;
   samples: Sample[];
+  downsampled?: boolean;
   summary: SeriesSummary;
   quality_spans: QualitySpan[];
 }
@@ -198,7 +199,8 @@ export async function deleteTag(tagId: string): Promise<void> {
 export async function fetchMultipleSeries(
   tagIds: string[],
   start: Date,
-  end: Date
+  end: Date,
+  maxBuckets?: number
 ): Promise<TagSeries[]> {
   if (tagIds.length === 0) {
     return [];
@@ -208,10 +210,26 @@ export async function fetchMultipleSeries(
     start: start.toISOString(),
     end: end.toISOString(),
   });
+  if (maxBuckets !== undefined && maxBuckets > 0) {
+    params.set("max_buckets", String(Math.floor(maxBuckets)));
+  }
   const res = await fetch(`/api/v1/query/series?${params.toString()}`);
   if (!res.ok) {
     throw new Error(await readErrorMessage(res, "Failed to query series"));
   }
   const payload: SeriesQueryResponse = await res.json();
   return payload.series;
+}
+
+export function buildCsvExportUrl(
+  tagIds: string[],
+  start: Date,
+  end: Date
+): string {
+  const params = new URLSearchParams({
+    tag_ids: tagIds.join(","),
+    start: start.toISOString(),
+    end: end.toISOString(),
+  });
+  return `/api/v1/export/csv?${params.toString()}`;
 }

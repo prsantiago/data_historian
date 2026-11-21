@@ -162,3 +162,133 @@ export function formatLegendValue(
   }
   return formatted;
 }
+
+export type ChartLayoutMode = "multi-y" | "stacked";
+
+export interface YAxisDescriptor {
+  scaleKey: string;
+  label: string;
+  /** uPlot axis side: 3 = left, 1 = right */
+  side: 1 | 3;
+  stroke: string;
+}
+
+export interface MultiYAxisConfig {
+  scaleKeyBySeries: string[];
+  axes: YAxisDescriptor[];
+}
+
+export function computeMaxBuckets(chartWidthPx: number): number {
+  const floored = Math.floor(chartWidthPx);
+  return Math.max(100, Math.min(2000, floored));
+}
+
+export function computeBrushZoomRange(
+  minSec: number,
+  maxSec: number,
+  minSpanSec = 1
+): { start: Date; end: Date } | null {
+  if (
+    !Number.isFinite(minSec) ||
+    !Number.isFinite(maxSec) ||
+    maxSec - minSec < minSpanSec
+  ) {
+    return null;
+  }
+  return {
+    start: new Date(minSec * 1000),
+    end: new Date(maxSec * 1000),
+  };
+}
+
+export function computeWheelZoomRange(
+  currentStart: Date,
+  currentEnd: Date,
+  cursorSec: number,
+  zoomIn: boolean,
+  factor = 0.75
+): { start: Date; end: Date } {
+  const startSec = currentStart.getTime() / 1000;
+  const endSec = currentEnd.getTime() / 1000;
+  const span = Math.max(endSec - startSec, 1);
+  const clampedCursor = Math.min(Math.max(cursorSec, startSec), endSec);
+  const leftRatio = (clampedCursor - startSec) / span;
+  const rightRatio = 1 - leftRatio;
+
+  const newSpan = Math.max(1, zoomIn ? span * factor : span / factor);
+  const nextStartSec = clampedCursor - newSpan * leftRatio;
+  const nextEndSec = clampedCursor + newSpan * rightRatio;
+
+  return {
+    start: new Date(nextStartSec * 1000),
+    end: new Date(nextEndSec * 1000),
+  };
+}
+
+export function computePanRange(
+  currentStart: Date,
+  currentEnd: Date,
+  fraction: number
+): { start: Date; end: Date } {
+  const spanMs = Math.max(currentEnd.getTime() - currentStart.getTime(), 1000);
+  const deltaMs = spanMs * fraction;
+  return {
+    start: new Date(currentStart.getTime() + deltaMs),
+    end: new Date(currentEnd.getTime() + deltaMs),
+  };
+}
+
+export function resolveSeriesInterpolation(
+  series: PlottedSeries
+): "step" | "linear" {
+  return series.interpolationMode === "step" ? "step" : "linear";
+}
+
+export function buildMultiYAxisConfig(
+  seriesList: PlottedSeries[]
+): MultiYAxisConfig {
+  const groupToScale = new Map<string, string>();
+  const groupCounts = new Map<string, number>();
+  const groupColors = new Map<string, string>();
+  const groupLabels = new Map<string, string>();
+  const scaleOrder: string[] = [];
+  const scaleKeyBySeries: string[] = [];
+
+  for (const s of seriesList) {
+    const unit = (s.engineeringUnit ?? "").trim();
+    const interp = resolveSeriesInterpolation(s);
+    const groupKey = `${interp}::${unit}`;
+
+    let scaleKey = groupToScale.get(groupKey);
+    if (!scaleKey) {
+      scaleKey = scaleOrder.length === 0 ? "y" : `y_${scaleOrder.length}`;
+      groupToScale.set(groupKey, scaleKey);
+      scaleOrder.push(scaleKey);
+      groupColors.set(scaleKey, s.color);
+      groupLabels.set(
+        scaleKey,
+        unit || (interp === "step" ? "State" : s.label)
+      );
+      groupCounts.set(scaleKey, 0);
+    }
+    groupCounts.set(scaleKey, (groupCounts.get(scaleKey) ?? 0) + 1);
+    scaleKeyBySeries.push(scaleKey);
+  }
+
+  const axes: YAxisDescriptor[] = scaleOrder.map((scaleKey, idx) => ({
+    scaleKey,
+    label: groupLabels.get(scaleKey) ?? "",
+    side: idx % 2 === 0 ? 3 : 1,
+    stroke:
+      (groupCounts.get(scaleKey) ?? 0) === 1
+        ? (groupColors.get(scaleKey) ?? "#94a3b8")
+        : "#94a3b8",
+  }));
+
+  return { scaleKeyBySeries, axes };
+}
+
+export function formatCrosshairTimestamp(tsSec: number): string {
+  const iso = new Date(tsSec * 1000).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 19)} UTC`;
+}

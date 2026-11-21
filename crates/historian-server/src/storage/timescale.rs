@@ -2,10 +2,16 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use shared::{Asset, DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag, TagId};
+use shared::{
+    Asset, DataType, InterpolationMode, QualityCode, QualitySpan, Sample, SampleValue,
+    SeriesSummary, Tag, TagId,
+};
 use sqlx::{PgPool, Row};
 
-use super::{MetadataStore, StorageError, TimeSeriesStore};
+use super::{
+    bucket_width_micros, compute_quality_spans, compute_series_summary, DownsampledSeries,
+    MetadataStore, StorageError, TimeSeriesStore, M4_POINTS_PER_BUCKET,
+};
 
 /// TimescaleDB implementation of `TimeSeriesStore` and `MetadataStore` (ADR-0001).
 /// All PostgreSQL/TimescaleDB SQL and `sqlx` types are strictly confined to this module.
@@ -327,6 +333,270 @@ impl TimeSeriesStore for TimescaleStore {
         .map_err(|e| StorageError::Backend(format!("failed to query samples: {e}")))?;
 
         rows.iter().map(row_to_sample).collect()
+    }
+
+    async fn query_series(
+        &self,
+        tag_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        max_buckets: Option<usize>,
+    ) -> Result<DownsampledSeries, StorageError> {
+        if max_buckets == Some(0) {
+            return Err(StorageError::InvalidInput(
+                "max_buckets must be >= 1".to_string(),
+            ));
+        }
+
+        if start > end {
+            return Ok(DownsampledSeries {
+                samples: Vec::new(),
+                downsampled: false,
+                summary: SeriesSummary::default(),
+                quality_spans: Vec::new(),
+            });
+        }
+
+        let Some(max_b) = max_buckets else {
+            let raw = self.query_raw_samples(tag_id, start, end).await?;
+            let summary = compute_series_summary(&raw);
+            let quality_spans = compute_quality_spans(&raw);
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        };
+
+        // First compute exact counts and min/max summary in SQL so we know whether raw fits.
+        let stats_row = sqlx::query(
+            r#"
+            WITH scoped AS (
+                SELECT
+                    quality_code,
+                    CASE
+                        WHEN value_type = 'float'
+                             AND value_float IS NOT NULL
+                             AND value_float != 'NaN'::double precision
+                             AND value_float != 'Infinity'::double precision
+                             AND value_float != '-Infinity'::double precision
+                            THEN value_float
+                        WHEN value_type = 'integer' THEN value_int::double precision
+                        WHEN value_type = 'boolean' THEN CASE WHEN value_bool THEN 1.0 ELSE 0.0 END
+                        ELSE NULL
+                    END AS num_val
+                FROM samples
+                WHERE tag_id = $1 AND timestamp >= $2 AND timestamp <= $3
+            )
+            SELECT
+                COUNT(*)::bigint AS total_count,
+                COUNT(*) FILTER (WHERE quality_code = 'Good')::bigint AS good_count,
+                COUNT(*) FILTER (WHERE quality_code = 'Uncertain')::bigint AS uncertain_count,
+                COUNT(*) FILTER (WHERE quality_code = 'Bad')::bigint AS bad_count,
+                MIN(num_val) FILTER (WHERE quality_code != 'Bad') AS min_val,
+                MAX(num_val) FILTER (WHERE quality_code != 'Bad') AS max_val
+            FROM scoped
+            "#,
+        )
+        .bind(tag_id)
+        .bind(start)
+        .bind(end)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to compute series stats: {e}")))?;
+
+        let total_count: i64 = stats_row.get("total_count");
+        let threshold = max_b.saturating_mul(M4_POINTS_PER_BUCKET);
+
+        if (total_count as usize) <= threshold {
+            let raw = self.query_raw_samples(tag_id, start, end).await?;
+            let summary = compute_series_summary(&raw);
+            let quality_spans = compute_quality_spans(&raw);
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        }
+
+        let Some(width_us) = bucket_width_micros(start, end, max_b) else {
+            let raw = self.query_raw_samples(tag_id, start, end).await?;
+            let summary = compute_series_summary(&raw);
+            let quality_spans = compute_quality_spans(&raw);
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        };
+
+        let max_bucket_idx = (max_b - 1) as i64;
+
+        // M4 (First / Min / Max / Last) Downsampling Buckets over non-Bad Samples,
+        // plus First/Last Bad boundary markers per bucket to preserve Bad Quality Code gaps.
+        let sample_rows = sqlx::query(
+            r#"
+            WITH bucketed AS (
+                SELECT
+                    tag_id,
+                    timestamp,
+                    value_type,
+                    value_float,
+                    value_int,
+                    value_bool,
+                    value_string,
+                    quality_code,
+                    raw_status_code,
+                    LEAST(
+                        $4::bigint,
+                        GREATEST(
+                            0::bigint,
+                            (TRUNC(EXTRACT(EPOCH FROM (timestamp - $2)) * 1000000)::bigint) / $5::bigint
+                        )
+                    ) AS bucket_idx,
+                    CASE
+                        WHEN value_type = 'float'
+                             AND value_float IS NOT NULL
+                             AND value_float != 'NaN'::double precision
+                             AND value_float != 'Infinity'::double precision
+                             AND value_float != '-Infinity'::double precision
+                            THEN value_float
+                        WHEN value_type = 'integer' THEN value_int::double precision
+                        WHEN value_type = 'boolean' THEN CASE WHEN value_bool THEN 1.0 ELSE 0.0 END
+                        ELSE NULL
+                    END AS num_val
+                FROM samples
+                WHERE tag_id = $1 AND timestamp >= $2 AND timestamp <= $3
+            ),
+            ranked_valid AS (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY timestamp ASC) AS rn_first,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY timestamp DESC) AS rn_last,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY num_val ASC NULLS LAST, timestamp ASC) AS rn_min,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY num_val DESC NULLS LAST, timestamp ASC) AS rn_max
+                FROM bucketed
+                WHERE quality_code != 'Bad'
+            ),
+            ranked_bad AS (
+                SELECT
+                    *,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY timestamp ASC) AS rn_first_bad,
+                    ROW_NUMBER() OVER (PARTITION BY bucket_idx ORDER BY timestamp DESC) AS rn_last_bad
+                FROM bucketed
+                WHERE quality_code = 'Bad'
+            ),
+            selected AS (
+                SELECT
+                    tag_id, timestamp, value_type, value_float, value_int,
+                    value_bool, value_string, quality_code, raw_status_code
+                FROM ranked_valid
+                WHERE rn_first = 1
+                   OR rn_last = 1
+                   OR (num_val IS NOT NULL AND (rn_min = 1 OR rn_max = 1))
+                UNION
+                SELECT
+                    tag_id, timestamp, value_type, value_float, value_int,
+                    value_bool, value_string, quality_code, raw_status_code
+                FROM ranked_bad
+                WHERE rn_first_bad = 1 OR rn_last_bad = 1
+            )
+            SELECT
+                tag_id, timestamp, value_type, value_float, value_int,
+                value_bool, value_string, quality_code, raw_status_code
+            FROM selected
+            ORDER BY timestamp ASC
+            "#,
+        )
+        .bind(tag_id)
+        .bind(start)
+        .bind(end)
+        .bind(max_bucket_idx)
+        .bind(width_us)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to query downsampled series: {e}")))?;
+
+        let samples: Vec<Sample> = sample_rows
+            .iter()
+            .map(row_to_sample)
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Compute exact contiguous non-Good Quality Code spans via gaps-and-islands in SQL.
+        let span_rows = sqlx::query(
+            r#"
+            WITH ordered AS (
+                SELECT
+                    timestamp,
+                    quality_code,
+                    CASE
+                        WHEN quality_code != LAG(quality_code) OVER (ORDER BY timestamp ASC) THEN 1
+                        ELSE 0
+                    END AS is_new_group
+                FROM samples
+                WHERE tag_id = $1 AND timestamp >= $2 AND timestamp <= $3
+            ),
+            grouped AS (
+                SELECT
+                    timestamp,
+                    quality_code,
+                    SUM(is_new_group) OVER (ORDER BY timestamp ASC) AS grp
+                FROM ordered
+            )
+            SELECT
+                quality_code,
+                MIN(timestamp) AS span_start,
+                MAX(timestamp) AS span_end,
+                COUNT(*)::bigint AS sample_count
+            FROM grouped
+            WHERE quality_code != 'Good'
+            GROUP BY grp, quality_code
+            ORDER BY span_start ASC
+            "#,
+        )
+        .bind(tag_id)
+        .bind(start)
+        .bind(end)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to query quality spans: {e}")))?;
+
+        let mut quality_spans = Vec::with_capacity(span_rows.len());
+        for row in &span_rows {
+            let quality_str: String = row.get("quality_code");
+            let count: i64 = row.get("sample_count");
+            quality_spans.push(QualitySpan {
+                quality_code: str_to_quality(&quality_str)?,
+                start: row.get("span_start"),
+                end: row.get("span_end"),
+                sample_count: count.max(0) as usize,
+            });
+        }
+
+        let good_count: i64 = stats_row.get("good_count");
+        let uncertain_count: i64 = stats_row.get("uncertain_count");
+        let bad_count: i64 = stats_row.get("bad_count");
+        let min_val: Option<f64> = stats_row.get("min_val");
+        let max_val: Option<f64> = stats_row.get("max_val");
+
+        let summary = SeriesSummary {
+            min: min_val,
+            max: max_val,
+            last: samples.last().cloned(),
+            good_count: good_count.max(0) as usize,
+            uncertain_count: uncertain_count.max(0) as usize,
+            bad_count: bad_count.max(0) as usize,
+        };
+
+        Ok(DownsampledSeries {
+            samples,
+            downsampled: true,
+            summary,
+            quality_spans,
+        })
     }
 
     async fn query_latest_samples(
