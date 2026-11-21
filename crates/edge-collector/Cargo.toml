@@ -12,6 +12,7 @@ clap = { version = "4", features = ["derive", "env"] }
 flate2 = "1"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 shared.workspace = true
@@ -24,4 +25,5 @@ tracing-subscriber.workspace = true
 axum.workspace = true
 factory-sim = { path = "../factory-sim" }
 historian-server = { path = "../historian-server" }
+tempfile = "3"
 tower-http.workspace = true

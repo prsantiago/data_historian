@@ -80,6 +80,20 @@ export interface SeriesQueryResponse {
   series: TagSeries[];
 }
 
+export type CollectorStatus = "Online" | "ReplayingBacklog" | "Offline";
+
+export interface CollectorHealth {
+  collector_id: string;
+  status: CollectorStatus;
+  samples_per_sec: number;
+  backlog_count: number;
+  buffer_disk_bytes: number;
+  source_connected: boolean;
+  last_ack_at?: string | null;
+  last_heartbeat_at: string;
+  evicted_samples: number;
+}
+
 export function sampleValueToNumber(val: SampleValue): number | null {
   switch (val.type) {
     case "float":
@@ -214,4 +228,12 @@ export async function fetchMultipleSeries(
   }
   const payload: SeriesQueryResponse = await res.json();
   return payload.series;
+}
+
+export async function fetchCollectors(): Promise<CollectorHealth[]> {
+  const res = await fetch("/api/v1/collectors");
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to fetch Edge Collectors"));
+  }
+  return res.json();
 }

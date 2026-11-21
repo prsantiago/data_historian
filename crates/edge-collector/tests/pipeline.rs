@@ -1,16 +1,19 @@
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
     extract::State,
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
     routing::{get, post},
     Json, Router,
 };
 use chrono::{TimeZone, Utc};
 use edge_collector::{
+    buffer::StoreAndForwardBuffer,
     driver::{DriverError, ProtocolDriver, TagSubscription},
     http_client::COLLECTOR_ID_HEADER,
     pipeline::{CollectorConfig, EdgeCollector},
@@ -20,9 +23,10 @@ use historian_server::{
     storage::{memory::InMemoryStore, MetadataStore, TimeSeriesStore},
 };
 use shared::{
-    DataType, IngestBatchRequest, IngestBatchResponse, InterpolationMode, QualityCode, Sample,
-    SampleValue, Tag,
+    CollectorHealth, CollectorHeartbeat, CollectorStatus, DataType, IngestBatchRequest,
+    IngestBatchResponse, InterpolationMode, QualityCode, Sample, SampleValue, Tag,
 };
+use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tower_http::decompression::RequestDecompressionLayer;
@@ -142,6 +146,7 @@ async fn pipeline_applies_deadband_heartbeat_quality_bypass_and_uploads_batches(
     ))
     .await;
 
+    let dir = tempdir().unwrap();
     let (driver, sample_in, _observed) = ScriptedDriver::new();
     let collector = EdgeCollector::new(
         CollectorConfig {
@@ -151,6 +156,8 @@ async fn pipeline_applies_deadband_heartbeat_quality_bypass_and_uploads_batches(
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(30),
             tag_prefix: None,
+            buffer_path: dir.path().join("seam-1.db"),
+            ..Default::default()
         },
         Arc::new(driver),
     )
@@ -220,6 +227,7 @@ async fn pipeline_reloads_updated_tag_config_and_propagates_subscriptions_to_dri
     ))
     .await;
 
+    let dir = tempdir().unwrap();
     let (driver, sample_in, observed_subs) = ScriptedDriver::new();
     let collector = EdgeCollector::new(
         CollectorConfig {
@@ -229,6 +237,8 @@ async fn pipeline_reloads_updated_tag_config_and_propagates_subscriptions_to_dri
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(25),
             tag_prefix: None,
+            buffer_path: dir.path().join("reload.db"),
+            ..Default::default()
         },
         Arc::new(driver),
     )
@@ -343,6 +353,7 @@ async fn multiple_edge_collectors_run_concurrently_with_distinct_identities() {
 
     let base_url = spawn_router(app).await;
 
+    let dir = tempdir().unwrap();
     let (driver1, tx1, _) = ScriptedDriver::new();
     let (driver2, tx2, _) = ScriptedDriver::new();
 
@@ -354,6 +365,8 @@ async fn multiple_edge_collectors_run_concurrently_with_distinct_identities() {
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(25),
             tag_prefix: Some("PlantA/Line1/".into()),
+            buffer_path: dir.path().join("line-1.db"),
+            ..Default::default()
         },
         Arc::new(driver1),
     )
@@ -367,6 +380,8 @@ async fn multiple_edge_collectors_run_concurrently_with_distinct_identities() {
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(25),
             tag_prefix: Some("PlantA/Line2/".into()),
+            buffer_path: dir.path().join("line-2.db"),
+            ..Default::default()
         },
         Arc::new(driver2),
     )
@@ -409,4 +424,427 @@ async fn multiple_edge_collectors_run_concurrently_with_distinct_identities() {
     let seen_collectors: HashSet<&str> = rec.iter().map(|(cid, _)| cid.as_str()).collect();
     assert!(seen_collectors.contains("collector-line-1"));
     assert!(seen_collectors.contains("collector-line-2"));
+}
+
+#[tokio::test]
+async fn pipeline_retries_on_5xx_and_timeout_until_2xx_ack_with_zero_loss_and_oldest_first_replay() {
+    #[derive(Clone)]
+    struct ProgrammableReceiver {
+        tags: Vec<Tag>,
+        attempts: Arc<AtomicUsize>,
+        accepted_samples: Arc<Mutex<Vec<Sample>>>,
+    }
+
+    let tag = make_tag("PlantA/Line1/Reactor1/Temp", 0.0, 0);
+    let state = ProgrammableReceiver {
+        tags: vec![tag.clone()],
+        attempts: Arc::new(AtomicUsize::new(0)),
+        accepted_samples: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    let app = Router::new()
+        .route(
+            "/api/v1/tags",
+            get(|State(st): State<ProgrammableReceiver>| async move { Json(st.tags) }),
+        )
+        .route(
+            "/api/v1/ingest",
+            post(
+                |State(st): State<ProgrammableReceiver>,
+                 Json(payload): Json<IngestBatchRequest>| async move {
+                    let attempt = st.attempts.fetch_add(1, Ordering::SeqCst);
+                    if attempt == 0 {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "simulated 503").into_response();
+                    }
+                    if attempt == 1 {
+                        // Simulate slow response exceeding collector HTTP timeout.
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        return (StatusCode::GATEWAY_TIMEOUT, "simulated timeout").into_response();
+                    }
+                    let count = payload.samples.len();
+                    st.accepted_samples.lock().unwrap().extend(payload.samples);
+                    (StatusCode::OK, Json(IngestBatchResponse { accepted: count })).into_response()
+                },
+            ),
+        )
+        .route(
+            "/api/v1/collectors/heartbeat",
+            post(|Json(hb): Json<CollectorHeartbeat>| async move {
+                Json(CollectorHealth {
+                    collector_id: hb.collector_id,
+                    status: hb.status,
+                    samples_per_sec: hb.samples_per_sec,
+                    backlog_count: hb.backlog_count,
+                    buffer_disk_bytes: hb.buffer_disk_bytes,
+                    source_connected: hb.source_connected,
+                    last_ack_at: hb.last_ack_at,
+                    last_heartbeat_at: Utc::now(),
+                    evicted_samples: hb.evicted_samples,
+                })
+            }),
+        )
+        .with_state(state.clone())
+        .layer(RequestDecompressionLayer::new());
+
+    let base_url = spawn_router(app).await;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("retry-saf.db");
+
+    let (driver, sample_in, _) = ScriptedDriver::new();
+    let collector = EdgeCollector::new(
+        CollectorConfig {
+            collector_id: "collector-retry".into(),
+            historian_url: base_url,
+            config_poll_interval: Duration::from_secs(60),
+            batch_max_size: 2,
+            batch_flush_interval: Duration::from_millis(20),
+            tag_prefix: None,
+            buffer_path: db_path.clone(),
+            buffer_max_bytes: 1024 * 1024,
+            heartbeat_interval: Duration::from_millis(50),
+            retry_initial_backoff: Duration::from_millis(20),
+            retry_max_backoff: Duration::from_millis(80),
+            request_timeout: Duration::from_millis(100),
+        },
+        Arc::new(driver),
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { collector.run(shutdown_rx).await });
+
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    for i in 0..6 {
+        sample_in
+            .send(Sample {
+                tag_id: tag.id.clone(),
+                timestamp: t0 + chrono::Duration::seconds(i),
+                value: SampleValue::Float(10.0 + i as f64),
+                quality_code: QualityCode::Good,
+                raw_status_code: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    // Wait until all 6 samples are acknowledged after transient 503 + timeout.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        if state.accepted_samples.lock().unwrap().len() >= 6 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for Backlog replay; received {:?}",
+            state.accepted_samples.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    handle.await.unwrap().unwrap();
+
+    let received = state.accepted_samples.lock().unwrap().clone();
+    assert_eq!(received.len(), 6, "zero Samples must be lost");
+    let secs: Vec<i64> = received
+        .iter()
+        .map(|s| (s.timestamp - t0).num_seconds())
+        .collect();
+    assert_eq!(secs, vec![0, 1, 2, 3, 4, 5], "Backlog must replay oldest-first");
+
+    // SQLite Backlog must be completely drained after 2xx ACKs.
+    let buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+    assert_eq!(buf.stats().unwrap().backlog_count, 0);
+}
+
+#[tokio::test]
+async fn pipeline_survives_simulated_process_restart_and_drains_backlog_with_zero_duplicates() {
+    let storage = Arc::new(InMemoryStore::new());
+    let tag = make_tag("PlantA/Line1/Pump1/Flow", 0.0, 0);
+    storage.upsert_tag(&tag).await.unwrap();
+
+    let ingest_enabled = Arc::new(AtomicBool::new(false));
+    let ingest_flag = ingest_enabled.clone();
+    let storage_for_ingest = storage.clone();
+    let storage_for_tags = storage.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/v1/tags",
+            get(move || {
+                let st = storage_for_tags.clone();
+                async move { Json(st.list_tags().await.unwrap()) }
+            }),
+        )
+        .route(
+            "/api/v1/ingest",
+            post(move |Json(payload): Json<IngestBatchRequest>| {
+                let enabled = ingest_flag.clone();
+                let st = storage_for_ingest.clone();
+                async move {
+                    if !enabled.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "server down").into_response();
+                    }
+                    let accepted = st.ingest_samples(&payload.samples).await.unwrap();
+                    (StatusCode::OK, Json(IngestBatchResponse { accepted })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/collectors/heartbeat",
+            post(|Json(hb): Json<CollectorHeartbeat>| async move {
+                Json(CollectorHealth {
+                    collector_id: hb.collector_id,
+                    status: hb.status,
+                    samples_per_sec: hb.samples_per_sec,
+                    backlog_count: hb.backlog_count,
+                    buffer_disk_bytes: hb.buffer_disk_bytes,
+                    source_connected: hb.source_connected,
+                    last_ack_at: hb.last_ack_at,
+                    last_heartbeat_at: Utc::now(),
+                    evicted_samples: hb.evicted_samples,
+                })
+            }),
+        )
+        .layer(RequestDecompressionLayer::new());
+
+    let base_url = spawn_router(app).await;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("crash-restart.db");
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+    // Run 1: Historian Server ingest is down -> Samples accumulate in SQLite on disk.
+    {
+        let (driver1, tx1, _) = ScriptedDriver::new();
+        let c1 = EdgeCollector::new(
+            CollectorConfig {
+                collector_id: "collector-crash".into(),
+                historian_url: base_url.clone(),
+                config_poll_interval: Duration::from_secs(60),
+                batch_max_size: 2,
+                batch_flush_interval: Duration::from_millis(20),
+                tag_prefix: None,
+                buffer_path: db_path.clone(),
+                buffer_max_bytes: 1024 * 1024,
+                heartbeat_interval: Duration::from_millis(50),
+                retry_initial_backoff: Duration::from_millis(25),
+                retry_max_backoff: Duration::from_millis(100),
+                request_timeout: Duration::from_secs(2),
+            },
+            Arc::new(driver1),
+        )
+        .unwrap();
+
+        let (sh_tx, sh_rx) = watch::channel(false);
+        let h1 = tokio::spawn(async move { c1.run(sh_rx).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        for i in 0..5 {
+            tx1.send(Sample {
+                tag_id: tag.id.clone(),
+                timestamp: t0 + chrono::Duration::seconds(i),
+                value: SampleValue::Float(50.0 + i as f64),
+                quality_code: QualityCode::Good,
+                raw_status_code: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = sh_tx.send(true);
+        h1.await.unwrap().unwrap();
+    }
+
+    // Verify all 5 Samples survived process shutdown on disk in SQLite.
+    {
+        let buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+        assert_eq!(buf.stats().unwrap().backlog_count, 5);
+    }
+
+    // Historian Server comes back online; start a fresh Edge Collector instance on the same DB.
+    ingest_enabled.store(true, Ordering::SeqCst);
+    {
+        let (driver2, _tx2, _) = ScriptedDriver::new();
+        let c2 = EdgeCollector::new(
+            CollectorConfig {
+                collector_id: "collector-crash".into(),
+                historian_url: base_url,
+                config_poll_interval: Duration::from_secs(60),
+                batch_max_size: 2,
+                batch_flush_interval: Duration::from_millis(20),
+                tag_prefix: None,
+                buffer_path: db_path.clone(),
+                buffer_max_bytes: 1024 * 1024,
+                heartbeat_interval: Duration::from_millis(50),
+                retry_initial_backoff: Duration::from_millis(20),
+                retry_max_backoff: Duration::from_millis(100),
+                request_timeout: Duration::from_secs(2),
+            },
+            Arc::new(driver2),
+        )
+        .unwrap();
+
+        let (sh_tx, sh_rx) = watch::channel(false);
+        let h2 = tokio::spawn(async move { c2.run(sh_rx).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let stored = storage
+                .query_raw_samples(&tag.id, t0, t0 + chrono::Duration::seconds(10))
+                .await
+                .unwrap();
+            if stored.len() == 5 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "timed out draining Backlog after restart");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let _ = sh_tx.send(true);
+        h2.await.unwrap().unwrap();
+    }
+
+    let stored = storage
+        .query_raw_samples(&tag.id, t0, t0 + chrono::Duration::seconds(10))
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 5);
+    let secs: Vec<i64> = stored.iter().map(|s| (s.timestamp - t0).num_seconds()).collect();
+    assert_eq!(secs, vec![0, 1, 2, 3, 4]);
+
+    let buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+    assert_eq!(buf.stats().unwrap().backlog_count, 0);
+}
+
+#[tokio::test]
+async fn pipeline_enforces_disk_quota_during_outage_and_reports_collector_health_heartbeats() {
+    let storage = Arc::new(InMemoryStore::new());
+    let tag = make_tag("PlantA/Line1/Quota/Temp", 0.0, 0);
+    storage.upsert_tag(&tag).await.unwrap();
+
+    let ingest_enabled = Arc::new(AtomicBool::new(false));
+    let ingest_flag = ingest_enabled.clone();
+    let storage_for_ingest = storage.clone();
+    let storage_for_tags = storage.clone();
+    let storage_for_hb = storage.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/v1/tags",
+            get(move || {
+                let st = storage_for_tags.clone();
+                async move { Json(st.list_tags().await.unwrap()) }
+            }),
+        )
+        .route(
+            "/api/v1/ingest",
+            post(move |Json(payload): Json<IngestBatchRequest>| {
+                let enabled = ingest_flag.clone();
+                let st = storage_for_ingest.clone();
+                async move {
+                    if !enabled.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "ingest offline").into_response();
+                    }
+                    let accepted = st.ingest_samples(&payload.samples).await.unwrap();
+                    (StatusCode::OK, Json(IngestBatchResponse { accepted })).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/collectors/heartbeat",
+            post(move |Json(hb): Json<CollectorHeartbeat>| {
+                let st = storage_for_hb.clone();
+                async move {
+                    let health = CollectorHealth {
+                        collector_id: hb.collector_id,
+                        status: hb.status,
+                        samples_per_sec: hb.samples_per_sec,
+                        backlog_count: hb.backlog_count,
+                        buffer_disk_bytes: hb.buffer_disk_bytes,
+                        source_connected: hb.source_connected,
+                        last_ack_at: hb.last_ack_at,
+                        last_heartbeat_at: Utc::now(),
+                        evicted_samples: hb.evicted_samples,
+                    };
+                    Json(st.upsert_collector_health(&health).await.unwrap())
+                }
+            }),
+        )
+        .layer(RequestDecompressionLayer::new());
+
+    let base_url = spawn_router(app).await;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("quota-pipeline.db");
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+
+    let (driver, tx, _) = ScriptedDriver::new();
+    let collector = EdgeCollector::new(
+        CollectorConfig {
+            collector_id: "collector-quota".into(),
+            historian_url: base_url,
+            config_poll_interval: Duration::from_secs(60),
+            batch_max_size: 4,
+            batch_flush_interval: Duration::from_millis(20),
+            tag_prefix: None,
+            buffer_path: db_path.clone(),
+            buffer_max_bytes: 1024, // Tiny cap to force oldest-first eviction
+            heartbeat_interval: Duration::from_millis(40),
+            retry_initial_backoff: Duration::from_millis(25),
+            retry_max_backoff: Duration::from_millis(80),
+            request_timeout: Duration::from_secs(2),
+        },
+        Arc::new(driver),
+    )
+    .unwrap();
+
+    let (sh_tx, sh_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { collector.run(sh_rx).await });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    for i in 0..25 {
+        tx.send(Sample {
+            tag_id: tag.id.clone(),
+            timestamp: t0 + chrono::Duration::seconds(i),
+            value: SampleValue::Float(i as f64),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    // Wait for heartbeats to report eviction + Backlog while ingest is down.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let collectors = storage.list_collector_health().await.unwrap();
+        if let Some(c) = collectors.iter().find(|c| c.collector_id == "collector-quota") {
+            if c.evicted_samples > 0 && c.backlog_count > 0 && c.backlog_count < 25 {
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for quota eviction heartbeat");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Restore ingest and wait for Backlog to drain and status to become Online with last_ack_at.
+    ingest_enabled.store(true, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let collectors = storage.list_collector_health().await.unwrap();
+        if let Some(c) = collectors.iter().find(|c| c.collector_id == "collector-quota") {
+            if c.backlog_count == 0 && c.status == CollectorStatus::Online && c.last_ack_at.is_some() {
+                assert!(c.source_connected);
+                assert!(c.evicted_samples > 0);
+                break;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for Online heartbeat after Backlog drain");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = sh_tx.send(true);
+    handle.await.unwrap().unwrap();
 }

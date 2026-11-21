@@ -3,18 +3,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{FromRef, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
-    Asset, AssetId, AssetTreeNode, AssetTreeResponse, IngestBatchRequest, IngestBatchResponse,
-    QualityCode, QualitySpan, Sample, SeriesQueryResponse, SeriesSummary, Tag, TagId, TagSeries,
-    TagWithLatest,
+    Asset, AssetId, AssetTreeNode, AssetTreeResponse, CollectorHealth, CollectorHeartbeat,
+    CollectorStatus, IngestBatchRequest, IngestBatchResponse, QualityCode, QualitySpan, Sample,
+    SeriesQueryResponse, SeriesSummary, Tag, TagId, TagSeries, TagWithLatest,
 };
 use tower_http::{
     cors::CorsLayer,
@@ -25,10 +25,25 @@ use tower_http::{
 
 use crate::storage::{MetadataStore, StorageError, TimeSeriesStore};
 
+/// Default staleness window after which an Edge Collector with no heartbeat is marked `Offline`.
+pub const DEFAULT_COLLECTOR_STALE_SECONDS: i64 = 15;
+
 #[derive(Clone)]
 pub struct AppState {
     pub ts_store: Arc<dyn TimeSeriesStore>,
     pub metadata_store: Arc<dyn MetadataStore>,
+}
+
+#[derive(Clone)]
+struct RouterState {
+    app: AppState,
+    collector_stale_after: Duration,
+}
+
+impl FromRef<RouterState> for AppState {
+    fn from_ref(state: &RouterState) -> Self {
+        state.app.clone()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -441,7 +456,72 @@ async fn delete_tag(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn post_collector_heartbeat(
+    State(state): State<RouterState>,
+    Json(heartbeat): Json<CollectorHeartbeat>,
+) -> Result<Json<CollectorHealth>, ApiError> {
+    if heartbeat.collector_id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "collector_id must not be empty".to_string(),
+        ));
+    }
+
+    let health = CollectorHealth {
+        collector_id: heartbeat.collector_id.trim().to_string(),
+        status: heartbeat.status,
+        samples_per_sec: if heartbeat.samples_per_sec.is_finite() {
+            heartbeat.samples_per_sec.max(0.0)
+        } else {
+            0.0
+        },
+        backlog_count: heartbeat.backlog_count,
+        buffer_disk_bytes: heartbeat.buffer_disk_bytes,
+        source_connected: heartbeat.source_connected,
+        last_ack_at: heartbeat.last_ack_at,
+        last_heartbeat_at: Utc::now(),
+        evicted_samples: heartbeat.evicted_samples,
+    };
+
+    let saved = state
+        .app
+        .metadata_store
+        .upsert_collector_health(&health)
+        .await?;
+    Ok(Json(saved))
+}
+
+async fn list_collectors(
+    State(state): State<RouterState>,
+) -> Result<Json<Vec<CollectorHealth>>, ApiError> {
+    let now = Utc::now();
+    let mut collectors = state.app.metadata_store.list_collector_health().await?;
+    for collector in &mut collectors {
+        if now.signed_duration_since(collector.last_heartbeat_at) > state.collector_stale_after {
+            collector.status = CollectorStatus::Offline;
+            collector.samples_per_sec = 0.0;
+        }
+    }
+    Ok(Json(collectors))
+}
+
 pub fn build_router(state: AppState, web_dist_dir: Option<PathBuf>) -> Router {
+    build_router_with_collector_timeout(
+        state,
+        web_dist_dir,
+        Duration::seconds(DEFAULT_COLLECTOR_STALE_SECONDS),
+    )
+}
+
+pub fn build_router_with_collector_timeout(
+    state: AppState,
+    web_dist_dir: Option<PathBuf>,
+    collector_stale_after: Duration,
+) -> Router {
+    let router_state = RouterState {
+        app: state,
+        collector_stale_after,
+    };
+
     let api_router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/ingest", post(ingest_samples))
@@ -457,7 +537,12 @@ pub fn build_router(state: AppState, web_dist_dir: Option<PathBuf>) -> Router {
             "/api/v1/tags/{id}",
             get(get_tag).put(update_tag).delete(delete_tag),
         )
-        .with_state(state);
+        .route("/api/v1/collectors", get(list_collectors))
+        .route(
+            "/api/v1/collectors/heartbeat",
+            post(post_collector_heartbeat),
+        )
+        .with_state(router_state);
 
     let router = match web_dist_dir {
         Some(dir) if dir.is_dir() => {
