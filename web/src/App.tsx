@@ -1,9 +1,12 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AssetTreeNode,
   AssetTreeResponse,
   buildCsvExportUrl,
+  buildWebSocketUrl,
+  CollectorHealth,
   fetchAssetTree,
+  fetchCollectors,
   fetchMultipleSeries,
   formatSampleValue,
   TagSeries,
@@ -15,6 +18,14 @@ import {
   computeWheelZoomRange,
   type ChartLayoutMode,
 } from "./chartData";
+import {
+  advanceLiveWindow,
+  applyLiveSamplesToAssetTree,
+  LiveStreamClient,
+  mergeLiveSamplesIntoSeries,
+  upsertCollectorHealth,
+  type ConnectionState,
+} from "./liveStream";
 import { AssetExplorer } from "./components/AssetExplorer";
 import { SeriesSummaryStrip } from "./components/SeriesSummaryStrip";
 import { SystemConfigView } from "./components/SystemConfigView";
@@ -95,6 +106,14 @@ export function App() {
   const [timeRange, setTimeRange] = useState<{ start: Date; end: Date }>(() =>
     makePresetWindow(60)
   );
+  const [queryRange, setQueryRange] = useState<{ start: Date; end: Date }>(
+    () => timeRange
+  );
+  const [isLive, setIsLive] = useState<boolean>(true);
+  const [connectionState, setConnectionState] =
+    useState<ConnectionState>("connecting");
+  const [collectors, setCollectors] = useState<CollectorHealth[]>([]);
+  const [collectorsLoading, setCollectorsLoading] = useState<boolean>(false);
   const [showCustomRange, setShowCustomRange] = useState<boolean>(false);
   const [customStartInput, setCustomStartInput] = useState<string>(() =>
     toUtcDatetimeLocal(timeRange.start)
@@ -108,6 +127,17 @@ export function App() {
   const [loadingTree, setLoadingTree] = useState<boolean>(false);
   const [loadingSeries, setLoadingSeries] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isLiveRef = useRef(isLive);
+  const selectedTagIdsRef = useRef(selectedTagIds);
+  const timeRangeRef = useRef(timeRange);
+  const activePresetMinutesRef = useRef(activePresetMinutes);
+  const liveClientRef = useRef<LiveStreamClient | null>(null);
+
+  isLiveRef.current = isLive;
+  selectedTagIdsRef.current = selectedTagIds;
+  timeRangeRef.current = timeRange;
+  activePresetMinutesRef.current = activePresetMinutes;
 
   const allTags = useMemo(() => collectAllTags(tree), [tree]);
   const tagMap = useMemo(() => {
@@ -132,9 +162,17 @@ export function App() {
   );
 
   const applyTimeRange = useCallback(
-    (start: Date, end: Date, presetMinutes: number | null) => {
+    (
+      start: Date,
+      end: Date,
+      presetMinutes: number | null,
+      liveMode: boolean
+    ) => {
       setActivePresetMinutes(presetMinutes);
-      setTimeRange({ start, end });
+      setIsLive(liveMode);
+      const next = { start, end };
+      setTimeRange(next);
+      setQueryRange(next);
       setCustomStartInput(toUtcDatetimeLocal(start));
       setCustomEndInput(toUtcDatetimeLocal(end));
     },
@@ -143,12 +181,13 @@ export function App() {
 
   const handleSelectPreset = (minutes: number) => {
     const next = makePresetWindow(minutes);
-    applyTimeRange(next.start, next.end, minutes);
+    applyTimeRange(next.start, next.end, minutes, true);
   };
 
   const handleChartTimeRangeChange = useCallback(
     (start: Date, end: Date) => {
-      applyTimeRange(start, end, null);
+      // Manual pan or zoom into history pauses Live auto-scroll cleanly.
+      applyTimeRange(start, end, null, false);
     },
     [applyTimeRange]
   );
@@ -166,12 +205,12 @@ export function App() {
       return;
     }
     setError(null);
-    applyTimeRange(start, end, null);
+    applyTimeRange(start, end, null, false);
   };
 
   const handlePan = (fraction: number) => {
     const next = computePanRange(timeRange.start, timeRange.end, fraction);
-    applyTimeRange(next.start, next.end, null);
+    applyTimeRange(next.start, next.end, null, false);
   };
 
   const handleZoomOut = () => {
@@ -184,7 +223,21 @@ export function App() {
       false,
       0.5
     );
-    applyTimeRange(next.start, next.end, null);
+    applyTimeRange(next.start, next.end, null, false);
+  };
+
+  const handleToggleLive = () => {
+    if (isLive) {
+      setIsLive(false);
+      return;
+    }
+    const end = new Date();
+    const spanMs =
+      activePresetMinutes !== null
+        ? activePresetMinutes * 60_000
+        : Math.max(timeRange.end.getTime() - timeRange.start.getTime(), 60_000);
+    const start = new Date(end.getTime() - spanMs);
+    applyTimeRange(start, end, activePresetMinutes, true);
   };
 
   const loadAssetTree = useCallback(async () => {
@@ -210,9 +263,30 @@ export function App() {
     }
   }, []);
 
+  const loadCollectors = useCallback(async (showSpinner = false) => {
+    if (showSpinner) {
+      setCollectorsLoading(true);
+    }
+    try {
+      const loaded = await fetchCollectors();
+      setCollectors(loaded);
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Failed to load Edge Collector health"
+      );
+    } finally {
+      if (showSpinner) {
+        setCollectorsLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void loadAssetTree();
-  }, [loadAssetTree]);
+    void loadCollectors(false);
+  }, [loadAssetTree, loadCollectors]);
 
   const loadSeries = useCallback(async () => {
     if (selectedTagIds.length === 0) {
@@ -224,8 +298,8 @@ export function App() {
     try {
       const results = await fetchMultipleSeries(
         selectedTagIds,
-        timeRange.start,
-        timeRange.end,
+        queryRange.start,
+        queryRange.end,
         maxBuckets
       );
       const next: Record<string, TagSeries> = {};
@@ -238,13 +312,97 @@ export function App() {
     } finally {
       setLoadingSeries(false);
     }
-  }, [selectedTagIds, timeRange.start, timeRange.end, maxBuckets]);
+  }, [selectedTagIds, queryRange.start, queryRange.end, maxBuckets]);
 
   useEffect(() => {
     if (activeView === "trends") {
       void loadSeries();
     }
   }, [activeView, loadSeries]);
+
+  useEffect(() => {
+    const client = new LiveStreamClient({
+      url: buildWebSocketUrl(),
+      onSamples: (incomingSamples) => {
+        // Always update Asset Explorer latest Sample values and Quality Code dots live.
+        setTree((prevTree) =>
+          applyLiveSamplesToAssetTree(prevTree, incomingSamples)
+        );
+
+        // Append live Samples smoothly onto the Trend Workspace chart when in Live mode.
+        if (!isLiveRef.current) {
+          return;
+        }
+        const currentRange = timeRangeRef.current;
+        const nextRange = advanceLiveWindow(currentRange, incomingSamples);
+        if (nextRange !== currentRange) {
+          timeRangeRef.current = nextRange;
+          setTimeRange(nextRange);
+        }
+        setSeriesByTag((prevSeries) =>
+          mergeLiveSamplesIntoSeries(
+            prevSeries,
+            incomingSamples,
+            selectedTagIdsRef.current,
+            nextRange.start,
+            nextRange.end
+          )
+        );
+      },
+      onCollectorHealth: (collector) => {
+        setCollectors((prev) => upsertCollectorHealth(prev, collector));
+      },
+      onConnectionStateChange: (state) => {
+        setConnectionState(state);
+      },
+      onReconnect: () => {
+        // Resynchronize visible chart, Asset tree, and Edge Collector health after reconnect.
+        void loadAssetTree();
+        void loadCollectors(false);
+        if (isLiveRef.current) {
+          const preset = activePresetMinutesRef.current;
+          const end = new Date();
+          const current = timeRangeRef.current;
+          const spanMs =
+            preset !== null
+              ? preset * 60_000
+              : Math.max(current.end.getTime() - current.start.getTime(), 60_000);
+          const next = { start: new Date(end.getTime() - spanMs), end };
+          setTimeRange(next);
+          setQueryRange(next);
+        } else {
+          const current = timeRangeRef.current;
+          setQueryRange({
+            start: new Date(current.start.getTime()),
+            end: new Date(current.end.getTime()),
+          });
+        }
+      },
+    });
+
+    liveClientRef.current = client;
+    client.setSubscriptions({
+      tagIds: selectedTagIdsRef.current,
+      allTags: true,
+      collectors: true,
+    });
+    client.connect();
+
+    return () => {
+      client.close();
+      if (liveClientRef.current === client) {
+        liveClientRef.current = null;
+      }
+    };
+  }, [loadAssetTree, loadCollectors]);
+
+  useEffect(() => {
+    liveClientRef.current?.setSubscriptions({
+      tagIds: selectedTagIds,
+      allTags: true,
+      collectors: true,
+    });
+  }, [selectedTagIds]);
 
   const handleToggleTag = (tagId: string) => {
     setSelectedTagIds((prev) =>
@@ -294,6 +452,36 @@ export function App() {
             <h1 className="text-base font-semibold tracking-tight">
               Data Historian
             </h1>
+            <span
+              data-testid="ws-connection-status"
+              data-connection-state={connectionState}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
+                connectionState === "connected"
+                  ? "border-emerald-700/60 bg-emerald-950/60 text-emerald-300"
+                  : connectionState === "reconnecting" ||
+                      connectionState === "connecting"
+                    ? "border-amber-700/60 bg-amber-950/60 text-amber-300"
+                    : "border-rose-700/60 bg-rose-950/60 text-rose-300"
+              }`}
+            >
+              <span
+                className={`h-1.5 w-1.5 rounded-full ${
+                  connectionState === "connected"
+                    ? "bg-emerald-400"
+                    : connectionState === "reconnecting" ||
+                        connectionState === "connecting"
+                      ? "bg-amber-400"
+                      : "bg-rose-400"
+                }`}
+              />
+              {connectionState === "connected"
+                ? "Connected"
+                : connectionState === "reconnecting"
+                  ? "Reconnecting..."
+                  : connectionState === "connecting"
+                    ? "Connecting..."
+                    : "Disconnected"}
+            </span>
           </div>
 
           <nav className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-xs font-medium">
@@ -401,6 +589,30 @@ export function App() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleToggleLive}
+                      data-testid="live-mode-toggle"
+                      data-live={isLive ? "true" : "false"}
+                      title={
+                        isLive
+                          ? "Streaming live Samples (click to pause)"
+                          : "Live auto-scroll paused (click to resume Live mode)"
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded border px-2.5 py-1 text-xs font-semibold transition ${
+                        isLive
+                          ? "border-emerald-600/70 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25"
+                          : "border-amber-600/60 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20"
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          isLive ? "animate-pulse bg-emerald-400" : "bg-amber-400"
+                        }`}
+                      />
+                      {isLive ? "Live" : "Paused"}
+                    </button>
+
                     <div
                       role="group"
                       aria-label="Chart Layout Mode"
@@ -586,7 +798,13 @@ export function App() {
             </div>
           </div>
         ) : (
-          <SystemConfigView onMetadataChanged={() => void loadAssetTree()} />
+          <SystemConfigView
+            collectors={collectors}
+            collectorsLoading={collectorsLoading}
+            connectionState={connectionState}
+            onRefreshCollectors={() => void loadCollectors(true)}
+            onMetadataChanged={() => void loadAssetTree()}
+          />
         )}
       </main>
     </div>

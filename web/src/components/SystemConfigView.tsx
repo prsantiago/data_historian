@@ -8,7 +8,6 @@ import {
   deleteAsset,
   deleteTag,
   fetchAssets,
-  fetchCollectors,
   fetchTags,
   InterpolationMode,
   Tag,
@@ -22,8 +21,13 @@ import {
   formatRelativeTimestamp,
   summarizeCollectors,
 } from "../collectorHealth";
+import type { ConnectionState } from "../liveStream";
 
 interface SystemConfigViewProps {
+  collectors: CollectorHealth[];
+  collectorsLoading: boolean;
+  connectionState: ConnectionState;
+  onRefreshCollectors: () => void;
   onMetadataChanged: () => void;
 }
 
@@ -58,15 +62,20 @@ function statusBadgeClass(status: CollectorStatus): string {
   }
 }
 
-export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
-  const [collectors, setCollectors] = useState<CollectorHealth[]>([]);
-  const [collectorsLoading, setCollectorsLoading] = useState(false);
+export function SystemConfigView({
+  collectors,
+  collectorsLoading,
+  connectionState,
+  onRefreshCollectors,
+  onMetadataChanged,
+}: SystemConfigViewProps) {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const [editingTagId, setEditingTagId] = useState<string | null>(null);
   const [tagForm, setTagForm] = useState<Tag>(EMPTY_TAG_FORM);
@@ -94,32 +103,17 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
     }
   }, []);
 
-  const loadCollectors = useCallback(async (showSpinner = false) => {
-    if (showSpinner) {
-      setCollectorsLoading(true);
-    }
-    try {
-      const loaded = await fetchCollectors();
-      setCollectors(loaded);
-    } catch (err) {
-      setError(
-        err instanceof Error ? err.message : "Failed to load Edge Collector health"
-      );
-    } finally {
-      if (showSpinner) {
-        setCollectorsLoading(false);
-      }
-    }
-  }, []);
-
   useEffect(() => {
     void loadMetadata();
-    void loadCollectors(true);
-    const interval = window.setInterval(() => {
-      void loadCollectors(false);
-    }, 3000);
-    return () => window.clearInterval(interval);
-  }, [loadMetadata, loadCollectors]);
+    onRefreshCollectors();
+  }, [loadMetadata, onRefreshCollectors]);
+
+  useEffect(() => {
+    const tick = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 5000);
+    return () => window.clearInterval(tick);
+  }, []);
 
   const handleSelectTagForEdit = (tag: Tag) => {
     setEditingTagId(tag.id);
@@ -316,9 +310,27 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
             <span className="rounded border border-rose-700/60 bg-rose-950/50 px-2 py-0.5 text-rose-300">
               Offline: {collectorSummary.offline}
             </span>
+            <span
+              className={`rounded border px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                connectionState === "connected"
+                  ? "border-emerald-700/60 bg-emerald-950/50 text-emerald-300"
+                  : connectionState === "reconnecting" ||
+                      connectionState === "connecting"
+                    ? "border-amber-700/60 bg-amber-950/50 text-amber-300"
+                    : "border-slate-700 bg-slate-900 text-slate-400"
+              }`}
+            >
+              {connectionState === "connected"
+                ? "Live Stream"
+                : connectionState === "reconnecting"
+                  ? "Reconnecting..."
+                  : connectionState === "connecting"
+                    ? "Connecting..."
+                    : "Disconnected"}
+            </span>
             <button
               type="button"
-              onClick={() => void loadCollectors(true)}
+              onClick={onRefreshCollectors}
               disabled={collectorsLoading}
               className="rounded border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
@@ -386,13 +398,13 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
                     className="py-2 pr-3 font-mono text-[11px] text-slate-300"
                     title={collector.last_ack_at ?? "No batch acknowledged yet"}
                   >
-                    {formatRelativeTimestamp(collector.last_ack_at)}
+                    {formatRelativeTimestamp(collector.last_ack_at, nowMs)}
                   </td>
                   <td
                     className="py-2 text-right font-mono text-[11px] text-slate-400"
                     title={collector.last_heartbeat_at}
                   >
-                    {formatRelativeTimestamp(collector.last_heartbeat_at)}
+                    {formatRelativeTimestamp(collector.last_heartbeat_at, nowMs)}
                   </td>
                 </tr>
               ))}

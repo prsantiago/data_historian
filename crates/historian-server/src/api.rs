@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::{
     body::Body,
-    extract::{FromRef, Path, Query, State},
+    extract::{ws::WebSocketUpgrade, FromRef, Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -26,6 +26,7 @@ use tower_http::{
 };
 
 use crate::storage::{MetadataStore, StorageError, TimeSeriesStore};
+use crate::ws::{handle_ws_upgrade, LiveHub};
 
 /// Default staleness window after which an Edge Collector with no heartbeat is marked `Offline`.
 pub const DEFAULT_COLLECTOR_STALE_SECONDS: i64 = 15;
@@ -40,6 +41,7 @@ pub struct AppState {
 struct RouterState {
     app: AppState,
     collector_stale_after: Duration,
+    live_hub: LiveHub,
 }
 
 impl FromRef<RouterState> for AppState {
@@ -111,11 +113,16 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn ingest_samples(
-    State(state): State<AppState>,
+    State(state): State<RouterState>,
     Json(payload): Json<IngestBatchRequest>,
 ) -> Result<Json<IngestBatchResponse>, ApiError> {
-    let accepted = state.ts_store.ingest_samples(&payload.samples).await?;
+    let accepted = state.app.ts_store.ingest_samples(&payload.samples).await?;
+    state.live_hub.publish_samples(payload.samples);
     Ok(Json(IngestBatchResponse { accepted }))
+}
+
+async fn ws_stream(ws: WebSocketUpgrade, State(state): State<RouterState>) -> Response {
+    handle_ws_upgrade(ws, state.live_hub)
 }
 
 async fn query_series(
@@ -410,6 +417,36 @@ async fn post_collector_heartbeat(
         .metadata_store
         .upsert_collector_health(&health)
         .await?;
+    state.live_hub.publish_collector_health(saved.clone());
+
+    if saved.status != CollectorStatus::Offline {
+        if let Ok(wait) = state.collector_stale_after.to_std() {
+            if !wait.is_zero() {
+                let metadata_store = state.app.metadata_store.clone();
+                let live_hub = state.live_hub.clone();
+                let collector_id = saved.collector_id.clone();
+                let heartbeat_ts = saved.last_heartbeat_at;
+                tokio::spawn(async move {
+                    tokio::time::sleep(wait).await;
+                    if let Ok(collectors) = metadata_store.list_collector_health().await {
+                        if let Some(mut current) = collectors
+                            .into_iter()
+                            .find(|c| c.collector_id == collector_id)
+                        {
+                            if current.last_heartbeat_at == heartbeat_ts
+                                && current.status != CollectorStatus::Offline
+                            {
+                                current.status = CollectorStatus::Offline;
+                                current.samples_per_sec = 0.0;
+                                live_hub.publish_collector_health(current);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
     Ok(Json(saved))
 }
 
@@ -588,10 +625,12 @@ pub fn build_router_with_collector_timeout(
     let router_state = RouterState {
         app: state,
         collector_stale_after,
+        live_hub: LiveHub::new(),
     };
 
     let api_router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/ws", get(ws_stream))
         .route("/api/v1/ingest", post(ingest_samples))
         .route("/api/v1/query/series", get(query_series))
         .route("/api/v1/export/csv", get(export_csv))
