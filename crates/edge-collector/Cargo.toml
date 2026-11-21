@@ -5,4 +5,23 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-opcua = { version = "0.19", default-features = false, features = ["client"] }
+async-trait.workspace = true
+chrono.workspace = true
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde.workspace = true
+serde_json.workspace = true
 shared.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+factory-sim = { path = "../factory-sim" }
+historian-server = { path = "../historian-server" }
+tower-http.workspace = true
