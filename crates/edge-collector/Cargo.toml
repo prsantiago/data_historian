@@ -26,4 +26,5 @@ axum.workspace = true
 factory-sim = { path = "../factory-sim" }
 historian-server = { path = "../historian-server" }
 tempfile = "3"
+tokio-tungstenite = "0.29"
 tower-http.workspace = true

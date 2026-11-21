@@ -7,10 +7,13 @@ license.workspace = true
 [dependencies]
 async-opcua = { version = "0.19", default-features = false, features = ["server"] }
 chrono.workspace = true
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
+flate2 = "1"
 rand = "0.8"
 rand_chacha = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde.workspace = true
+serde_json.workspace = true
 shared.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
@@ -20,4 +23,6 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 async-opcua = { version = "0.19", default-features = false, features = ["client"] }
+axum.workspace = true
+historian-server = { path = "../historian-server" }
 tempfile = "3"
