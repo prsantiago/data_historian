@@ -1,0 +1,10 @@
+# Normal plant operation: steady waveforms, minimal jitter, clean Quality Codes.
+name = "normal"
+tags = 12
+rate_ms = 1000
+seed = 42
+jitter_scale = 0.5
+chaos_rate = 0.0
+failure_rate = 0.0
+spike_rate = 0.005
+drop_rate = 0.0

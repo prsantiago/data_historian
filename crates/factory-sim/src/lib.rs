@@ -1,2 +1,6 @@
-//! Factory Simulator crate — virtual industrial plant and History Seeder.
-//! Live OPC UA simulation and History Seeder are implemented in subsequent tickets.
+//! Factory Simulator crate — virtual industrial plant over OPC UA.
+
+pub mod commands;
+pub mod plant;
+pub mod scenario;
+pub mod server;
