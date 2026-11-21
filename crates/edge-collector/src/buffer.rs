@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{params, Connection};
-use shared::Sample;
+use shared::{Sample, Tag};
 use thiserror::Error;
 use tracing::warn;
 
@@ -77,6 +77,11 @@ impl StoreAndForwardBuffer {
                 timestamp_ns INTEGER NOT NULL,
                 payload_json TEXT NOT NULL,
                 payload_bytes INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS cached_tags (
+                tag_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
             );
             "#,
         )?;
@@ -249,6 +254,42 @@ impl StoreAndForwardBuffer {
             logical_bytes: logical_bytes.max(0) as u64,
             disk_bytes,
         })
+    }
+
+    /// Persist the latest fetched Tag configuration snapshot into local SQLite so the
+    /// Edge Collector can start collecting immediately even if the Historian Server is
+    /// unreachable on a subsequent restart.
+    pub fn save_cached_tags(&self, tags: &[Tag]) -> Result<(), BufferError> {
+        let mut conn = self.conn.lock().map_err(|_| BufferError::LockPoisoned)?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM cached_tags", [])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO cached_tags (tag_id, payload_json) VALUES (?1, ?2)",
+            )?;
+            for tag in tags {
+                let payload_json = serde_json::to_string(tag)?;
+                stmt.execute(params![tag.id, payload_json])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Load the last cached Tag configuration snapshot from local SQLite.
+    pub fn load_cached_tags(&self) -> Result<Vec<Tag>, BufferError> {
+        let conn = self.conn.lock().map_err(|_| BufferError::LockPoisoned)?;
+        let mut stmt =
+            conn.prepare_cached("SELECT payload_json FROM cached_tags ORDER BY tag_id ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+
+        let mut tags = Vec::new();
+        for row in rows {
+            let payload_json = row?;
+            let tag: Tag = serde_json::from_str(&payload_json)?;
+            tags.push(tag);
+        }
+        Ok(tags)
     }
 }
 

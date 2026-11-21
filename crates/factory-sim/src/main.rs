@@ -47,9 +47,9 @@ struct RunArgs {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Combined chaos Fault probability per tick in 0.0..=1.0 (overrides Scenario)
-    #[arg(long = "chaos-rate")]
-    chaos_rate: Option<f64>,
+    /// Combined Fault probability per tick in 0.0..=1.0 (overrides Scenario)
+    #[arg(long = "fault-rate")]
+    fault_rate: Option<f64>,
 
     /// Bad/Uncertain sensor failure probability per tick in 0.0..=1.0 (overrides Scenario)
     #[arg(long = "failure-rate")]
@@ -98,9 +98,9 @@ struct SeedArgs {
     #[arg(long)]
     seed: Option<u64>,
 
-    /// Combined chaos Fault probability per tick in 0.0..=1.0 (overrides Scenario)
-    #[arg(long = "chaos-rate")]
-    chaos_rate: Option<f64>,
+    /// Combined Fault probability per tick in 0.0..=1.0 (overrides Scenario)
+    #[arg(long = "fault-rate")]
+    fault_rate: Option<f64>,
 
     /// Bad/Uncertain sensor failure probability per tick in 0.0..=1.0 (overrides Scenario)
     #[arg(long = "failure-rate")]
@@ -184,7 +184,7 @@ async fn run_seed(args: SeedArgs) -> Result<(), Box<dyn std::error::Error>> {
         tags: args.tags,
         rate_ms: args.rate_ms,
         seed: args.seed,
-        chaos_rate: args.chaos_rate,
+        fault_rate: args.fault_rate,
         failure_rate: args.failure_rate,
         spike_rate: args.spike_rate,
         drop_rate: args.drop_rate,
@@ -239,7 +239,7 @@ async fn run_simulator(args: RunArgs) -> Result<(), Box<dyn std::error::Error>> 
         tags: args.tags,
         rate_ms: args.rate_ms,
         seed: args.seed,
-        chaos_rate: args.chaos_rate,
+        fault_rate: args.fault_rate,
         failure_rate: args.failure_rate,
         spike_rate: args.spike_rate,
         drop_rate: args.drop_rate,

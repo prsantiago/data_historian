@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::str::FromStr;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -62,23 +63,8 @@ fn map_delete_err(context: &str, err: sqlx::Error) -> StorageError {
     StorageError::Backend(format!("{context}: {err}"))
 }
 
-fn quality_to_str(q: QualityCode) -> &'static str {
-    match q {
-        QualityCode::Good => "Good",
-        QualityCode::Uncertain => "Uncertain",
-        QualityCode::Bad => "Bad",
-    }
-}
-
 fn str_to_quality(s: &str) -> Result<QualityCode, StorageError> {
-    match s {
-        "Good" => Ok(QualityCode::Good),
-        "Uncertain" => Ok(QualityCode::Uncertain),
-        "Bad" => Ok(QualityCode::Bad),
-        other => Err(StorageError::Backend(format!(
-            "unknown quality_code in database: {other}"
-        ))),
-    }
+    QualityCode::from_str(s).map_err(StorageError::Backend)
 }
 
 fn data_type_to_str(dt: DataType) -> &'static str {
@@ -282,7 +268,7 @@ impl TimeSeriesStore for TimescaleStore {
                     value_strings.push(Some(v.clone()));
                 }
             }
-            quality_codes.push(quality_to_str(sample.quality_code));
+            quality_codes.push(sample.quality_code.as_str());
             raw_status_codes.push(sample.raw_status_code.map(i64::from));
         }
 
@@ -936,6 +922,27 @@ impl MetadataStore for TimescaleStore {
         .map_err(|e| StorageError::Backend(format!("failed to upsert collector health: {e}")))?;
 
         row_to_collector_health(&row)
+    }
+
+    async fn get_collector_health(
+        &self,
+        collector_id: &str,
+    ) -> Result<Option<CollectorHealth>, StorageError> {
+        let row = sqlx::query(
+            r#"
+            SELECT
+                collector_id, status, samples_per_sec, backlog_count, buffer_disk_bytes,
+                source_connected, last_ack_at, last_heartbeat_at, evicted_samples
+            FROM collector_health
+            WHERE collector_id = $1
+            "#,
+        )
+        .bind(collector_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to fetch collector health: {e}")))?;
+
+        row.as_ref().map(row_to_collector_health).transpose()
     }
 
     async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError> {

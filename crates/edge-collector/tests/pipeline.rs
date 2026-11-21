@@ -848,3 +848,301 @@ async fn pipeline_enforces_disk_quota_during_outage_and_reports_collector_health
     let _ = sh_tx.send(true);
     handle.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn pipeline_emits_timer_heartbeat_samples_when_source_stays_completely_silent() {
+    let storage = Arc::new(InMemoryStore::new());
+    let tag = make_tag("PlantA/Line1/Reactor1/SteadyTemp", 10.0, 120);
+    storage.upsert_tag(&tag).await.unwrap();
+
+    let base_url = spawn_router(build_router(
+        AppState {
+            ts_store: storage.clone(),
+            metadata_store: storage.clone(),
+        },
+        None,
+    ))
+    .await;
+
+    let dir = tempdir().unwrap();
+    let (driver, sample_in, _observed) = ScriptedDriver::new();
+    let collector = EdgeCollector::new(
+        CollectorConfig {
+            collector_id: "collector-steady-hb".into(),
+            historian_url: base_url,
+            config_poll_interval: Duration::from_secs(60),
+            batch_max_size: 10,
+            batch_flush_interval: Duration::from_millis(20),
+            tag_prefix: None,
+            buffer_path: dir.path().join("steady-hb.db"),
+            ..Default::default()
+        },
+        Arc::new(driver),
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { collector.run(shutdown_rx).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let t0 = Utc::now();
+    // Send a single baseline Sample and then zero additional Samples from the driver.
+    sample_in
+        .send(Sample {
+            tag_id: tag.id.clone(),
+            timestamp: t0,
+            value: SampleValue::Float(75.5),
+            quality_code: QualityCode::Good,
+            raw_status_code: Some(0),
+        })
+        .await
+        .unwrap();
+
+    // Wait for timer-driven Heartbeat Interval (120ms) to fire at least once while source is silent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let stored = storage
+            .query_raw_samples(
+                &tag.id,
+                t0 - chrono::Duration::seconds(1),
+                Utc::now() + chrono::Duration::seconds(5),
+            )
+            .await
+            .unwrap();
+        if stored.len() >= 2 {
+            assert_eq!(stored[0].value, SampleValue::Float(75.5));
+            assert_eq!(stored[1].value, SampleValue::Float(75.5));
+            assert!(
+                stored[1].timestamp >= stored[0].timestamp + chrono::Duration::milliseconds(100),
+                "expected timer heartbeat timestamp > baseline, got {:?} vs {:?}",
+                stored[0].timestamp,
+                stored[1].timestamp
+            );
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for timer-driven Heartbeat Interval Sample; stored={stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_starts_collecting_from_sqlite_cached_tags_when_historian_server_is_down_at_boot() {
+    let storage = Arc::new(InMemoryStore::new());
+    let tag = make_tag("PlantA/Line1/Reactor1/CachedBootTemp", 0.5, 60_000);
+    storage.upsert_tag(&tag).await.unwrap();
+
+    let server_online = Arc::new(AtomicBool::new(false));
+    let flag_tags = server_online.clone();
+    let flag_ingest = server_online.clone();
+    let st_tags = storage.clone();
+    let st_ingest = storage.clone();
+
+    let app = Router::new()
+        .route(
+            "/api/v1/tags",
+            get(move || {
+                let online = flag_tags.clone();
+                let st = st_tags.clone();
+                async move {
+                    if !online.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "server offline").into_response();
+                    }
+                    (StatusCode::OK, Json(st.list_tags().await.unwrap())).into_response()
+                }
+            }),
+        )
+        .route(
+            "/api/v1/ingest",
+            post(move |Json(payload): Json<IngestBatchRequest>| {
+                let online = flag_ingest.clone();
+                let st = st_ingest.clone();
+                async move {
+                    if !online.load(Ordering::SeqCst) {
+                        return (StatusCode::SERVICE_UNAVAILABLE, "server offline").into_response();
+                    }
+                    let accepted = st.ingest_samples(&payload.samples).await.unwrap();
+                    (StatusCode::OK, Json(IngestBatchResponse { accepted })).into_response()
+                }
+            }),
+        )
+        .layer(RequestDecompressionLayer::new());
+
+    let base_url = spawn_router(app).await;
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("cached-boot.db");
+
+    // Pre-populate the SQLite cached_tags table from a previous run.
+    {
+        let buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+        buf.save_cached_tags(std::slice::from_ref(&tag)).unwrap();
+    }
+
+    // Boot EdgeCollector while Historian Server is completely offline (fetch_tags returns 503).
+    let (driver, sample_in, observed_subs) = ScriptedDriver::new();
+    let collector = EdgeCollector::new(
+        CollectorConfig {
+            collector_id: "collector-cached-boot".into(),
+            historian_url: base_url,
+            config_poll_interval: Duration::from_millis(50),
+            batch_max_size: 10,
+            batch_flush_interval: Duration::from_millis(20),
+            tag_prefix: None,
+            buffer_path: db_path.clone(),
+            retry_initial_backoff: Duration::from_millis(25),
+            retry_max_backoff: Duration::from_millis(100),
+            ..Default::default()
+        },
+        Arc::new(driver),
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { collector.run(shutdown_rx).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Driver must immediately receive the cached Tag subscription despite Historian Server being down!
+    {
+        let subs = observed_subs.lock().unwrap();
+        assert!(!subs.is_empty());
+        assert_eq!(subs[0].len(), 1);
+        assert_eq!(subs[0][0].tag_id, tag.id);
+    }
+
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    // Send 3 Samples while Historian Server is still down (t=0 baseline 70.0, t=1 70.2 suppressed by 0.5 deadband, t=2 71.0 forwarded).
+    for (secs, val) in [(0, 70.0), (1, 70.2), (2, 71.0)] {
+        sample_in
+            .send(Sample {
+                tag_id: tag.id.clone(),
+                timestamp: t0 + chrono::Duration::seconds(secs),
+                value: SampleValue::Float(val),
+                quality_code: QualityCode::Good,
+                raw_status_code: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Now bring Historian Server online and verify the 2 forwarded Samples drain cleanly.
+    server_online.store(true, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let stored = storage
+            .query_raw_samples(&tag.id, t0, t0 + chrono::Duration::seconds(10))
+            .await
+            .unwrap();
+        if stored.len() == 2 {
+            assert_eq!(stored[0].value, SampleValue::Float(70.0));
+            assert_eq!(stored[1].value, SampleValue::Float(71.0));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for cached-boot Backlog to drain; stored={stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    handle.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn pipeline_retains_and_retries_persist_batch_when_sqlite_enqueue_fails_transiently() {
+    let storage = Arc::new(InMemoryStore::new());
+    let tag = make_tag("PlantA/Line1/Reactor1/TransientSqliteTemp", 0.0, 0);
+    storage.upsert_tag(&tag).await.unwrap();
+
+    let base_url = spawn_router(build_router(
+        AppState {
+            ts_store: storage.clone(),
+            metadata_store: storage.clone(),
+        },
+        None,
+    ))
+    .await;
+
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("transient-sqlite-err.db");
+
+    // Initialize the buffer schema and install a temporary SQLite trigger that forces the first INSERT to fail.
+    {
+        let _buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_insert BEFORE INSERT ON buffered_samples \
+             BEGIN SELECT RAISE(ABORT, 'simulated transient disk error'); END;",
+        )
+        .unwrap();
+    }
+
+    let (driver, sample_in, _observed) = ScriptedDriver::new();
+    let collector = EdgeCollector::new(
+        CollectorConfig {
+            collector_id: "collector-sqlite-retry".into(),
+            historian_url: base_url,
+            config_poll_interval: Duration::from_secs(60),
+            batch_max_size: 10,
+            batch_flush_interval: Duration::from_millis(20),
+            tag_prefix: None,
+            buffer_path: db_path.clone(),
+            ..Default::default()
+        },
+        Arc::new(driver),
+    )
+    .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(async move { collector.run(shutdown_rx).await });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    // Send a single Sample while `fail_insert` trigger is active -> first buffer.enqueue fails!
+    sample_in
+        .send(Sample {
+            tag_id: tag.id.clone(),
+            timestamp: t0,
+            value: SampleValue::Float(88.8),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        })
+        .await
+        .unwrap();
+
+    // Give the pipeline time to hit the first failed enqueue attempt.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Now drop the fault trigger so the next retry succeeds without any new Sample arriving.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_insert;").unwrap();
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let stored = storage
+            .query_raw_samples(&tag.id, t0, t0 + chrono::Duration::seconds(5))
+            .await
+            .unwrap();
+        if stored.len() == 1 {
+            assert_eq!(stored[0].value, SampleValue::Float(88.8));
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Sample was lost after transient buffer.enqueue failure; stored={stored:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let _ = shutdown_tx.send(true);
+    handle.await.unwrap().unwrap();
+}

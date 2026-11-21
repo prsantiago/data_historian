@@ -9,12 +9,79 @@ import {
   type ConnectionState,
   type WebSocketLike,
 } from "../src/liveStream.ts";
-import type {
-  AssetTreeResponse,
-  CollectorHealth,
-  Sample,
-  TagSeries,
+import {
+  buildWebSocketUrl,
+  type AssetTreeResponse,
+  type CollectorHealth,
+  type Sample,
+  type TagSeries,
 } from "../src/api.ts";
+import {
+  BAD_QUALITY_LABEL,
+  formatQualitySampleLabel,
+  qualityBadgeClass,
+  qualityDotClass,
+  qualityTextClass,
+} from "../src/quality.ts";
+
+describe("WebSocket URL builder and shared QualityCode helpers", () => {
+  it("builds /api/v1/ws/live WebSocket URL for http and https", () => {
+    assert.equal(
+      buildWebSocketUrl({ protocol: "http:", host: "127.0.0.1:8080" }),
+      "ws://127.0.0.1:8080/api/v1/ws/live"
+    );
+    assert.equal(
+      buildWebSocketUrl({ protocol: "https:", host: "historian.local" }),
+      "wss://historian.local/api/v1/ws/live"
+    );
+  });
+
+  it("provides consistent QualityCode dot, badge, text classes and labels", () => {
+    assert.equal(qualityDotClass("Good"), "bg-emerald-400");
+    assert.equal(qualityDotClass("Uncertain"), "bg-amber-400");
+    assert.equal(qualityDotClass("Bad"), "bg-rose-500");
+    assert.equal(qualityDotClass(undefined), "bg-slate-600");
+
+    assert.equal(
+      qualityBadgeClass("Good"),
+      "bg-emerald-500/20 text-emerald-300"
+    );
+    assert.equal(
+      qualityBadgeClass("Uncertain"),
+      "bg-amber-500/20 text-amber-300"
+    );
+    assert.equal(qualityBadgeClass("Bad"), "bg-rose-500/20 text-rose-300");
+
+    assert.equal(qualityTextClass("Good"), "text-emerald-300");
+    assert.equal(qualityTextClass("Uncertain"), "text-amber-300");
+    assert.equal(qualityTextClass("Bad"), "font-semibold text-rose-400");
+
+    assert.equal(
+      formatQualitySampleLabel(
+        {
+          tag_id: "t",
+          timestamp: "2026-02-01T10:00:00Z",
+          value: { type: "float", value: 75.1 },
+          quality_code: "Bad",
+        },
+        "°C"
+      ),
+      BAD_QUALITY_LABEL
+    );
+    assert.equal(
+      formatQualitySampleLabel(
+        {
+          tag_id: "t",
+          timestamp: "2026-02-01T10:00:00Z",
+          value: { type: "float", value: 75.1 },
+          quality_code: "Good",
+        },
+        "°C"
+      ),
+      "75.10 °C"
+    );
+  });
+});
 
 describe("Live Trend Workspace series merge", () => {
   it("advances sliding Live window when incoming Samples exceed window end", () => {

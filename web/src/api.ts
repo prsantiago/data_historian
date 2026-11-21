@@ -117,7 +117,7 @@ export function buildWebSocketUrl(locationLike?: {
       ? window.location
       : { protocol: "http:", host: "127.0.0.1:8080" });
   const wsProto = loc.protocol === "https:" ? "wss:" : "ws:";
-  return `${wsProto}//${loc.host}/api/v1/ws`;
+  return `${wsProto}//${loc.host}/api/v1/ws/live`;
 }
 
 export function sampleValueToNumber(val: SampleValue): number | null {

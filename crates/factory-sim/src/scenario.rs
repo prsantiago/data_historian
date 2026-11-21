@@ -30,7 +30,8 @@ pub struct Scenario {
     pub rate_ms: u64,
     pub seed: u64,
     pub jitter_scale: f64,
-    pub chaos_rate: f64,
+    #[serde(alias = "chaos_rate")]
+    pub fault_rate: f64,
     pub failure_rate: f64,
     pub spike_rate: f64,
     pub drop_rate: f64,
@@ -44,7 +45,7 @@ impl Default for Scenario {
             rate_ms: 1000,
             seed: 42,
             jitter_scale: 0.5,
-            chaos_rate: 0.0,
+            fault_rate: 0.0,
             failure_rate: 0.0,
             spike_rate: 0.005,
             drop_rate: 0.0,
@@ -58,7 +59,7 @@ pub struct ScenarioOverrides {
     pub tags: Option<usize>,
     pub rate_ms: Option<u64>,
     pub seed: Option<u64>,
-    pub chaos_rate: Option<f64>,
+    pub fault_rate: Option<f64>,
     pub failure_rate: Option<f64>,
     pub spike_rate: Option<f64>,
     pub drop_rate: Option<f64>,
@@ -112,8 +113,8 @@ impl Scenario {
         if let Some(seed) = overrides.seed {
             self.seed = seed;
         }
-        if let Some(chaos_rate) = overrides.chaos_rate {
-            self.chaos_rate = chaos_rate;
+        if let Some(fault_rate) = overrides.fault_rate {
+            self.fault_rate = fault_rate;
         }
         if let Some(failure_rate) = overrides.failure_rate {
             self.failure_rate = failure_rate;
@@ -141,7 +142,7 @@ impl Scenario {
             ));
         }
         for (field, val) in [
-            ("chaos_rate", self.chaos_rate),
+            ("fault_rate", self.fault_rate),
             ("failure_rate", self.failure_rate),
             ("spike_rate", self.spike_rate),
             ("drop_rate", self.drop_rate),

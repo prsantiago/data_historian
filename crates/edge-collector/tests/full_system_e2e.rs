@@ -29,29 +29,45 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
-/// Build an `AppState` backed by real `TimescaleStore` when `DATABASE_URL` is set,
-/// or `InMemoryStore` when `DATABASE_URL` is unset (default for `cargo test --workspace`).
-async fn create_app_state() -> AppState {
-    match std::env::var("DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => {
-            let store = Arc::new(
-                TimescaleStore::connect(&url)
-                    .await
-                    .expect("failed to connect to TimescaleDB from DATABASE_URL"),
-            );
-            AppState {
-                ts_store: store.clone(),
-                metadata_store: store,
+/// Underlying storage adapter shared across Historian Server restarts.
+/// Uses `TimescaleStore` when `DATABASE_URL` is set, or `InMemoryStore` otherwise.
+#[derive(Clone)]
+enum TestStorage {
+    Timescale(Arc<TimescaleStore>),
+    Memory(Arc<InMemoryStore>),
+}
+
+impl TestStorage {
+    async fn from_env() -> Self {
+        match std::env::var("DATABASE_URL") {
+            Ok(url) if !url.trim().is_empty() => {
+                let store = Arc::new(
+                    TimescaleStore::connect(&url)
+                        .await
+                        .expect("failed to connect to TimescaleDB from DATABASE_URL"),
+                );
+                Self::Timescale(store)
             }
-        }
-        _ => {
-            let store = Arc::new(InMemoryStore::new());
-            AppState {
-                ts_store: store.clone(),
-                metadata_store: store,
-            }
+            _ => Self::Memory(Arc::new(InMemoryStore::new())),
         }
     }
+
+    fn fresh_app_state(&self) -> AppState {
+        match self {
+            Self::Timescale(store) => AppState {
+                ts_store: store.clone(),
+                metadata_store: store.clone(),
+            },
+            Self::Memory(store) => AppState {
+                ts_store: store.clone(),
+                metadata_store: store.clone(),
+            },
+        }
+    }
+}
+
+async fn create_app_state() -> AppState {
+    TestStorage::from_env().await.fresh_app_state()
 }
 
 struct RunningHistorian {
@@ -81,7 +97,7 @@ impl RunningHistorian {
         Self {
             addr,
             base_url: format!("http://{addr}"),
-            ws_url: format!("ws://{addr}/api/v1/ws"),
+            ws_url: format!("ws://{addr}/api/v1/ws/live"),
             shutdown_tx: Some(shutdown_tx),
             task,
         }
@@ -140,7 +156,7 @@ async fn e2e_live_opcua_to_collector_to_historian_http_and_websocket_flow() {
             seed: Some(42),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -324,7 +340,7 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
             seed: Some(101),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -337,8 +353,9 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
     .await
     .expect("Factory Simulator should start");
 
-    let state = create_app_state().await;
-    let historian = RunningHistorian::start(state.clone(), "127.0.0.1:0".parse().unwrap()).await;
+    let storage = TestStorage::from_env().await;
+    let historian =
+        RunningHistorian::start(storage.fresh_app_state(), "127.0.0.1:0".parse().unwrap()).await;
     let fixed_addr = historian.addr;
     let base_url = historian.base_url.clone();
 
@@ -390,7 +407,7 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
 
     // 1. Wait for initial pre-outage Samples to arrive in Historian Server
     let pre_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
+    let pre_outage_samples = loop {
         let resp: SeriesQueryResponse = http
             .get(format!("{base_url}/api/v1/query/series"))
             .query(&[
@@ -404,15 +421,15 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
             .json()
             .await
             .unwrap();
-        if resp.series[0].samples.len() >= 2 {
-            break;
+        if resp.series[0].samples.len() >= 3 {
+            break resp.series[0].samples.clone();
         }
         assert!(
             tokio::time::Instant::now() < pre_deadline,
             "timed out waiting for pre-outage Samples"
         );
         tokio::time::sleep(Duration::from_millis(40)).await;
-    }
+    };
 
     // 2. Stop Historian Server mid-run while Factory Simulator & Edge Collector keep running
     let outage_start = Utc::now();
@@ -422,22 +439,30 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
     let inspector = StoreAndForwardBuffer::open(&buffer_path, DEFAULT_BUFFER_MAX_BYTES).unwrap();
     let backlog_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut peak_backlog = 0;
-    loop {
+    let buffered_during_outage = loop {
         let stats = inspector.stats().unwrap();
         peak_backlog = peak_backlog.max(stats.backlog_count);
-        if stats.backlog_count >= 5 {
-            break;
+        if stats.backlog_count >= 6 {
+            let buffered: Vec<_> = inspector
+                .peek_oldest(10_000)
+                .unwrap()
+                .into_iter()
+                .map(|b| b.sample)
+                .collect();
+            break buffered;
         }
         assert!(
             tokio::time::Instant::now() < backlog_deadline,
             "SQLite Store-and-Forward Backlog did not grow during outage (peak={peak_backlog})"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    };
     let outage_end = Utc::now();
 
-    // 3. Restart Historian Server on the exact same port with the same store
-    let restarted_historian = RunningHistorian::start(state, fixed_addr).await;
+    // 3. Restart Historian Server on the exact same port with a fresh router/server state
+    //    sharing the underlying storage adapter (`Arc<InMemoryStore>` or `TimescaleStore`).
+    let restarted_historian =
+        RunningHistorian::start(storage.fresh_app_state(), fixed_addr).await;
 
     // Wait for SQLite Backlog to drain completely to zero
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
@@ -498,12 +523,39 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
 
     let samples = &resp.series[0].samples;
     assert!(
-        samples.len() >= peak_backlog as usize,
-        "expected at least {peak_backlog} drained Samples, got {}",
+        samples.len() >= pre_outage_samples.len() + buffered_during_outage.len(),
+        "expected at least {} total Samples (pre={} + buffered={}), got {}",
+        pre_outage_samples.len() + buffered_during_outage.len(),
+        pre_outage_samples.len(),
+        buffered_during_outage.len(),
         samples.len()
     );
 
-    // Zero duplicates: timestamps must be strictly increasing
+    // Every pre-outage Sample must still be present
+    for expected in &pre_outage_samples {
+        assert!(
+            samples.contains(expected),
+            "pre-outage Sample was lost across server restart: {expected:?}"
+        );
+    }
+
+    // Every single Sample buffered in SQLite during the outage must be present in the Historian Server
+    for expected in &buffered_during_outage {
+        assert!(
+            samples.contains(expected),
+            "Sample buffered in SQLite during outage was lost during Backlog replay: {expected:?}"
+        );
+    }
+
+    // Zero duplicates and zero outage dropout gaps across the entire chronological series:
+    // timestamps must be strictly increasing and continuous across the stop/restart boundary.
+    let last_pre_ts = pre_outage_samples.last().unwrap().timestamp;
+    let first_buffered_ts = buffered_during_outage.first().unwrap().timestamp;
+    assert!(
+        (first_buffered_ts - last_pre_ts).num_milliseconds() <= 250,
+        "detected Sample gap between last pre-outage Sample ({last_pre_ts}) and first SQLite buffered Sample ({first_buffered_ts})"
+    );
+
     for window in samples.windows(2) {
         assert!(
             window[0].timestamp < window[1].timestamp,
@@ -511,17 +563,14 @@ async fn e2e_historian_server_outage_accumulates_sqlite_backlog_and_drains_with_
             window[0].timestamp,
             window[1].timestamp
         );
+        let gap_ms = (window[1].timestamp - window[0].timestamp).num_milliseconds();
+        assert!(
+            gap_ms <= 250,
+            "Sample dropout gap ({gap_ms}ms) detected between {:?} and {:?} across outage ({outage_start}..{outage_end})",
+            window[0].timestamp,
+            window[1].timestamp
+        );
     }
-
-    // Samples captured during the outage window must have been replayed cleanly
-    let outage_samples = samples
-        .iter()
-        .filter(|s| s.timestamp >= outage_start && s.timestamp <= outage_end)
-        .count();
-    assert!(
-        outage_samples >= 3,
-        "expected Samples buffered during outage ({outage_start}..{outage_end}) to be replayed, got {outage_samples}"
-    );
 
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), collector_task).await;
@@ -540,7 +589,7 @@ async fn e2e_live_bad_quality_fault_excludes_bad_from_min_max_and_emits_quality_
             failure_rate: Some(0.0),
             spike_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();

@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,7 +18,7 @@ use opcua::types::{
     DataValue, MessageSecurityMode, MonitoredItemCreateRequest, NodeId, TimestampsToReturn,
     UserTokenPolicy, Variant,
 };
-use shared::{QualityCode, Sample, SampleValue, TagId};
+use shared::{DataType, QualityCode, Sample, SampleValue, TagId};
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
@@ -52,6 +52,7 @@ impl Default for OpcUaDriverConfig {
 pub struct OpcUaDriver {
     config: OpcUaDriverConfig,
     connected: Arc<AtomicBool>,
+    last_values: Arc<Mutex<HashMap<TagId, SampleValue>>>,
 }
 
 impl OpcUaDriver {
@@ -59,6 +60,7 @@ impl OpcUaDriver {
         Self {
             config,
             connected: Arc::new(AtomicBool::new(false)),
+            last_values: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -123,19 +125,20 @@ impl OpcUaDriver {
         &self,
         session: &Session,
         subs: &[TagSubscription],
-        sample_tx: mpsc::Sender<Sample>,
+        raw_tx: mpsc::UnboundedSender<Sample>,
     ) -> Result<Option<u32>, String> {
         if subs.is_empty() {
             return Ok(None);
         }
 
-        let mut node_to_tag: HashMap<NodeId, TagId> = HashMap::with_capacity(subs.len());
+        let mut node_to_tag: HashMap<NodeId, (TagId, DataType)> =
+            HashMap::with_capacity(subs.len());
         let mut items: Vec<MonitoredItemCreateRequest> = Vec::with_capacity(subs.len());
 
         for sub in subs {
             match NodeId::from_str(&sub.source_address) {
                 Ok(node_id) => {
-                    node_to_tag.insert(node_id.clone(), sub.tag_id.clone());
+                    node_to_tag.insert(node_id.clone(), (sub.tag_id.clone(), sub.data_type));
                     items.push(MonitoredItemCreateRequest::from(node_id));
                 }
                 Err(err) => {
@@ -154,6 +157,7 @@ impl OpcUaDriver {
         }
 
         let map = Arc::new(node_to_tag);
+        let last_values = self.last_values.clone();
         let sub_id = session
             .create_subscription(
                 self.config.publishing_interval,
@@ -164,9 +168,17 @@ impl OpcUaDriver {
                 true,
                 DataChangeCallback::new(move |dv: DataValue, item| {
                     let node_id = &item.item_to_monitor().node_id;
-                    if let Some(tag_id) = map.get(node_id) {
-                        if let Some(sample) = data_value_to_sample(tag_id, dv) {
-                            let _ = sample_tx.try_send(sample);
+                    if let Some((tag_id, data_type)) = map.get(node_id) {
+                        if let Some(sample) =
+                            data_value_to_sample(tag_id, *data_type, dv, &last_values)
+                        {
+                            if let Err(err) = raw_tx.send(sample) {
+                                warn!(
+                                    tag_id = %tag_id,
+                                    error = %err,
+                                    "failed to forward OPC UA Sample from callback; receiver closed"
+                                );
+                            }
                         }
                     }
                 }),
@@ -202,6 +214,29 @@ impl ProtocolDriver for OpcUaDriver {
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), DriverError> {
         let mut backoff = self.config.initial_retry_delay;
+        let (raw_tx, mut raw_rx) = mpsc::unbounded_channel::<Sample>();
+        let forward_tx = sample_tx.clone();
+        let forward_task = tokio::spawn(async move {
+            while let Some(sample) = raw_rx.recv().await {
+                match forward_tx.try_send(sample) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(sample)) => {
+                        warn!(
+                            tag_id = %sample.tag_id,
+                            "Edge Collector sample channel full; applying async backpressure instead of dropping Sample"
+                        );
+                        if forward_tx.send(sample).await.is_err() {
+                            warn!("Edge Collector sample channel closed while applying backpressure");
+                            break;
+                        }
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        debug!("Edge Collector sample channel closed");
+                        break;
+                    }
+                }
+            }
+        });
 
         'reconnect: loop {
             if *shutdown_rx.borrow() || sample_tx.is_closed() {
@@ -238,7 +273,7 @@ impl ProtocolDriver for OpcUaDriver {
 
             let initial_subs = subscriptions_rx.borrow_and_update().clone();
             let mut active_sub_id = match self
-                .subscribe_tags(&session, &initial_subs, sample_tx.clone())
+                .subscribe_tags(&session, &initial_subs, raw_tx.clone())
                 .await
             {
                 Ok(id) => id,
@@ -275,7 +310,7 @@ impl ProtocolDriver for OpcUaDriver {
                         if let Some(old_id) = active_sub_id.take() {
                             let _ = session.delete_subscription(old_id).await;
                         }
-                        match self.subscribe_tags(&session, &updated_subs, sample_tx.clone()).await {
+                        match self.subscribe_tags(&session, &updated_subs, raw_tx.clone()).await {
                             Ok(id) => active_sub_id = id,
                             Err(err) => {
                                 warn!(
@@ -305,11 +340,27 @@ impl ProtocolDriver for OpcUaDriver {
             }
         }
 
+        drop(raw_tx);
+        let _ = forward_task.await;
         Ok(())
     }
 }
 
-fn data_value_to_sample(tag_id: &str, dv: DataValue) -> Option<Sample> {
+fn default_value_for_type(data_type: DataType) -> SampleValue {
+    match data_type {
+        DataType::Float => SampleValue::Float(0.0),
+        DataType::Integer => SampleValue::Integer(0),
+        DataType::Boolean => SampleValue::Boolean(false),
+        DataType::String => SampleValue::String(String::new()),
+    }
+}
+
+fn data_value_to_sample(
+    tag_id: &str,
+    data_type: DataType,
+    dv: DataValue,
+    last_values: &Mutex<HashMap<TagId, SampleValue>>,
+) -> Option<Sample> {
     let status = dv.status();
     let quality_code = if status.is_good() {
         QualityCode::Good
@@ -338,12 +389,22 @@ fn data_value_to_sample(tag_id: &str, dv: DataValue) -> Option<Sample> {
         Some(Variant::Byte(v)) => SampleValue::Integer(v as i64),
         Some(Variant::Boolean(v)) => SampleValue::Boolean(v),
         Some(Variant::String(s)) => SampleValue::String(s.as_ref().to_owned()),
-        None if quality_code == QualityCode::Bad => SampleValue::Float(0.0),
+        None | Some(Variant::Empty) if quality_code != QualityCode::Good => last_values
+            .lock()
+            .ok()
+            .and_then(|g| g.get(tag_id).cloned())
+            .unwrap_or_else(|| default_value_for_type(data_type)),
         other => {
             debug!(tag_id, variant = ?other, "ignoring unsupported OPC UA Variant");
             return None;
         }
     };
+
+    if quality_code != QualityCode::Bad {
+        if let Ok(mut guard) = last_values.lock() {
+            guard.insert(tag_id.to_owned(), value.clone());
+        }
+    }
 
     Some(Sample {
         tag_id: tag_id.to_owned(),
@@ -352,4 +413,49 @@ fn data_value_to_sample(tag_id: &str, dv: DataValue) -> Option<Sample> {
         quality_code,
         raw_status_code: Some(status.bits()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opcua::types::{DateTime as OpcDateTime, StatusCode};
+
+    #[test]
+    fn bad_data_value_with_no_variant_preserves_last_known_value_or_tag_data_type() {
+        let last_values: Mutex<HashMap<TagId, SampleValue>> = Mutex::new(HashMap::new());
+        let dt = OpcDateTime::now();
+
+        // 1. Float Tag: first receives Good 78.4, then Bad with no value (None) -> preserves 78.4 instead of fake 0.0
+        let good_float = DataValue::new_at_status(Variant::Double(78.4), dt, StatusCode::Good);
+        let s1 = data_value_to_sample("temp", DataType::Float, good_float, &last_values).unwrap();
+        assert_eq!(s1.value, SampleValue::Float(78.4));
+        assert_eq!(s1.quality_code, QualityCode::Good);
+
+        let mut bad_empty = DataValue::null();
+        bad_empty.status = Some(StatusCode::BadSensorFailure);
+        bad_empty.source_timestamp = Some(dt);
+        let s2 = data_value_to_sample("temp", DataType::Float, bad_empty.clone(), &last_values)
+            .unwrap();
+        assert_eq!(s2.quality_code, QualityCode::Bad);
+        assert_eq!(
+            s2.value,
+            SampleValue::Float(78.4),
+            "Bad Sample without Variant must preserve last known value instead of injecting 0.0"
+        );
+
+        // 2. Boolean Tag with no prior value -> preserves Boolean type rather than Float(0.0)
+        let s_bool =
+            data_value_to_sample("pump", DataType::Boolean, bad_empty.clone(), &last_values)
+                .unwrap();
+        assert_eq!(s_bool.quality_code, QualityCode::Bad);
+        assert_eq!(s_bool.value, SampleValue::Boolean(false));
+
+        // 3. Integer Tag with prior value 1450 -> preserves Integer(1450)
+        let good_int = DataValue::new_at_status(Variant::Int64(1450), dt, StatusCode::Good);
+        let _ = data_value_to_sample("rpm", DataType::Integer, good_int, &last_values).unwrap();
+        let s_int =
+            data_value_to_sample("rpm", DataType::Integer, bad_empty, &last_values).unwrap();
+        assert_eq!(s_int.quality_code, QualityCode::Bad);
+        assert_eq!(s_int.value, SampleValue::Integer(1450));
+    }
 }

@@ -3,7 +3,6 @@ import {
   type AssetTreeNode,
   type AssetTreeResponse,
   type CollectorHealth,
-  type QualitySpan,
   type Sample,
   type SeriesSummary,
   type TagSeries,
@@ -11,6 +10,7 @@ import {
   type WsClientMessage,
   type WsServerMessage,
 } from "./api.ts";
+import { deriveQualitySpans } from "./quality.ts";
 
 export function advanceLiveWindow(
   current: { start: Date; end: Date },
@@ -66,41 +66,6 @@ function recomputeSummary(samples: Sample[]): SeriesSummary {
     uncertain_count: uncertainCount,
     bad_count: badCount,
   };
-}
-
-function recomputeQualitySpans(samples: Sample[]): QualitySpan[] {
-  const spans: QualitySpan[] = [];
-  let active: QualitySpan | null = null;
-
-  for (const sample of samples) {
-    if (sample.quality_code === "Good") {
-      if (active) {
-        spans.push(active);
-        active = null;
-      }
-      continue;
-    }
-
-    if (active && active.quality_code === sample.quality_code) {
-      active.end = sample.timestamp;
-      active.sample_count += 1;
-    } else {
-      if (active) {
-        spans.push(active);
-      }
-      active = {
-        quality_code: sample.quality_code,
-        start: sample.timestamp,
-        end: sample.timestamp,
-        sample_count: 1,
-      };
-    }
-  }
-
-  if (active) {
-    spans.push(active);
-  }
-  return spans;
 }
 
 export function mergeLiveSamplesIntoSeries(
@@ -164,7 +129,7 @@ export function mergeLiveSamplesIntoSeries(
       samples: mergedSamples,
       downsampled: existing?.downsampled ?? false,
       summary: recomputeSummary(mergedSamples),
-      quality_spans: recomputeQualitySpans(mergedSamples),
+      quality_spans: deriveQualitySpans(mergedSamples),
     };
   }
 

@@ -78,6 +78,13 @@ fn interactive_commands_parse_cleanly() {
         Some(SimCommand::SetSpikeRate(0.1))
     );
     assert_eq!(
+        SimCommand::parse("set fault-rate 0.05").unwrap(),
+        Some(SimCommand::SetFaultRate(0.05))
+    );
+    assert!(SimCommand::help_text().contains("set fault-rate"));
+    assert!(SimCommand::help_text().contains("Freeze Tag value at current Sample"));
+    assert!(!SimCommand::help_text().contains("reading"));
+    assert_eq!(
         SimCommand::parse("fault bad PlantA/Line1/Reactor1/Temperature").unwrap(),
         Some(SimCommand::InjectFault {
             target: FaultTarget::Tag("PlantA/Line1/Reactor1/Temperature".into()),
@@ -132,7 +139,7 @@ fn targeted_faults_and_live_rate_changes_affect_subsequent_steps() {
         .with_overrides(&ScenarioOverrides {
             failure_rate: Some(0.0),
             spike_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             drop_rate: Some(0.0),
             ..Default::default()
         })

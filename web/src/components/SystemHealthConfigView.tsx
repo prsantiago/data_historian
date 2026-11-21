@@ -23,7 +23,7 @@ import {
 } from "../collectorHealth";
 import type { ConnectionState } from "../liveStream";
 
-interface SystemConfigViewProps {
+interface SystemHealthConfigViewProps {
   collectors: CollectorHealth[];
   collectorsLoading: boolean;
   connectionState: ConnectionState;
@@ -62,13 +62,13 @@ function statusBadgeClass(status: CollectorStatus): string {
   }
 }
 
-export function SystemConfigView({
+export function SystemHealthConfigView({
   collectors,
   collectorsLoading,
   connectionState,
   onRefreshCollectors,
   onMetadataChanged,
-}: SystemConfigViewProps) {
+}: SystemHealthConfigViewProps) {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState("");

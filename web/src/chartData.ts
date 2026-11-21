@@ -6,6 +6,7 @@ import {
   type Sample,
   type SeriesSummary,
 } from "./api.ts";
+import { BAD_QUALITY_LABEL, deriveQualitySpans } from "./quality.ts";
 
 export interface PlottedSeries {
   tagId: string;
@@ -34,41 +35,6 @@ export interface PreparedChartData {
   seriesQualities: (QualityCode | undefined)[][];
   badSpans: ChartQualityBand[];
   uncertainSpans: ChartQualityBand[];
-}
-
-function deriveSpansFromSamples(samples: Sample[]): QualitySpan[] {
-  const spans: QualitySpan[] = [];
-  let active: QualitySpan | null = null;
-
-  for (const sample of samples) {
-    if (sample.quality_code === "Good") {
-      if (active) {
-        spans.push(active);
-        active = null;
-      }
-      continue;
-    }
-
-    if (active && active.quality_code === sample.quality_code) {
-      active.end = sample.timestamp;
-      active.sample_count += 1;
-    } else {
-      if (active) {
-        spans.push(active);
-      }
-      active = {
-        quality_code: sample.quality_code,
-        start: sample.timestamp,
-        end: sample.timestamp,
-        sample_count: 1,
-      };
-    }
-  }
-
-  if (active) {
-    spans.push(active);
-  }
-  return spans;
 }
 
 export function prepareChartData(seriesList: PlottedSeries[]): PreparedChartData {
@@ -100,7 +66,7 @@ export function prepareChartData(seriesList: PlottedSeries[]): PreparedChartData
     const spans =
       series.qualitySpans !== undefined
         ? series.qualitySpans
-        : deriveSpansFromSamples(series.samples);
+        : deriveQualitySpans(series.samples);
 
     for (const span of spans) {
       if (span.quality_code === "Bad" || span.quality_code === "Uncertain") {
@@ -151,7 +117,7 @@ export function formatLegendValue(
   engineeringUnit?: string
 ): string {
   if (quality === "Bad") {
-    return "BAD";
+    return BAD_QUALITY_LABEL;
   }
   if (val === null || val === undefined || Number.isNaN(val)) {
     return "—";

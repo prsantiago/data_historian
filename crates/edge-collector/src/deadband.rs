@@ -5,14 +5,12 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Duration, Utc};
 use shared::{QualityCode, Sample, SampleValue, Tag, TagId};
 
-/// Numeric change threshold mode for a Tag's Deadband.
+/// Numeric change threshold mode for a Tag's Deadband in Engineering Units.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeadbandMode {
-    /// Forward when `|new - last| >= threshold`. Values `<= 0.0` disable numeric Deadband.
-    Absolute(f64),
-    /// Forward when `|new - last| >= |last| * (percent / 100.0)` (or `new != 0.0` when `last == 0.0`).
+    /// Suppress when `|new - last| <= threshold`; forward only when `|new - last| > threshold`.
     /// Values `<= 0.0` disable numeric Deadband.
-    Percentage(f64),
+    Absolute(f64),
 }
 
 /// Per-Tag Deadband and Heartbeat Interval configuration.
@@ -45,6 +43,7 @@ struct LastForwarded {
     timestamp: DateTime<Utc>,
     value: SampleValue,
     quality_code: QualityCode,
+    raw_status_code: Option<u32>,
 }
 
 /// Stateful per-Tag Deadband and Heartbeat Interval filter.
@@ -90,8 +89,8 @@ impl DeadbandFilter {
     ///    Sample, always forwards.
     /// 4. Non-numeric (`Boolean`, `String`) Samples forward immediately on value change and
     ///    suppress identical values until Heartbeat Interval.
-    /// 5. Numeric (`Float`, `Integer`) Samples forward when the configured Deadband threshold is
-    ///    met or exceeded (or when Deadband is `<= 0.0`).
+    /// 5. Numeric (`Float`, `Integer`) Samples forward when `|value - last_forwarded| > deadband`
+    ///    (or when Deadband is `<= 0.0`).
     pub fn should_forward(&mut self, sample: &Sample) -> bool {
         let config = self
             .configs
@@ -122,11 +121,40 @@ impl DeadbandFilter {
                     timestamp: sample.timestamp,
                     value: sample.value.clone(),
                     quality_code: sample.quality_code,
+                    raw_status_code: sample.raw_status_code,
                 },
             );
         }
 
         forward
+    }
+
+    /// Re-emit the last baseline Sample at timestamp `now` for any Tag whose configured
+    /// Heartbeat Interval has elapsed (`now - last_forwarded.timestamp >= heartbeat_interval`)
+    /// without receiving a new forwarded Sample.
+    pub fn due_heartbeats(&mut self, now: DateTime<Utc>) -> Vec<Sample> {
+        let mut emitted = Vec::new();
+
+        for (tag_id, last) in &mut self.last_forwarded {
+            let config = self.configs.get(tag_id).copied().unwrap_or_default();
+            if config.heartbeat_interval_ms == 0 {
+                continue;
+            }
+            let interval = Duration::milliseconds(config.heartbeat_interval_ms as i64);
+            if (now - last.timestamp) >= interval {
+                last.timestamp = now;
+                emitted.push(Sample {
+                    tag_id: tag_id.clone(),
+                    timestamp: now,
+                    value: last.value.clone(),
+                    quality_code: last.quality_code,
+                    raw_status_code: last.raw_status_code,
+                });
+            }
+        }
+
+        emitted.sort_by(|a, b| a.tag_id.cmp(&b.tag_id));
+        emitted
     }
 }
 
@@ -157,17 +185,7 @@ fn numeric_exceeds_deadband(last: f64, current: f64, mode: DeadbandMode) -> bool
             if threshold <= 0.0 {
                 true
             } else {
-                (current - last).abs() >= threshold
-            }
-        }
-        DeadbandMode::Percentage(percent) => {
-            if percent <= 0.0 {
-                true
-            } else if last == 0.0 {
-                current != 0.0
-            } else {
-                let threshold = last.abs() * (percent / 100.0);
-                (current - last).abs() >= threshold
+                (current - last).abs() > threshold
             }
         }
     }

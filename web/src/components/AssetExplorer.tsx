@@ -2,9 +2,14 @@ import { useMemo, useState } from "react";
 import {
   AssetTreeNode,
   AssetTreeResponse,
-  formatSampleValue,
+  type QualityCode,
   TagWithLatest,
 } from "../api";
+import {
+  formatQualitySampleLabel,
+  qualityDotClass,
+  qualityTextClass,
+} from "../quality";
 
 interface AssetExplorerProps {
   tree: AssetTreeResponse;
@@ -51,30 +56,8 @@ function filterNode(node: AssetTreeNode, query: string): AssetTreeNode | null {
   return null;
 }
 
-function qualityColorClass(quality?: string): string {
-  switch (quality) {
-    case "Good":
-      return "text-emerald-300";
-    case "Uncertain":
-      return "text-amber-300";
-    case "Bad":
-      return "text-rose-400 font-semibold";
-    default:
-      return "text-slate-400";
-  }
-}
-
-function qualityDotClass(quality?: string): string {
-  switch (quality) {
-    case "Good":
-      return "bg-emerald-400";
-    case "Uncertain":
-      return "bg-amber-400";
-    case "Bad":
-      return "bg-rose-500";
-    default:
-      return "bg-slate-600";
-  }
+function qualityColorClass(quality?: QualityCode): string {
+  return qualityTextClass(quality, "text-emerald-300");
 }
 
 export function AssetExplorer({
@@ -150,13 +133,7 @@ export function AssetExplorer({
               latest?.quality_code
             )}`}
           >
-            {latest
-              ? latest.quality_code === "Bad"
-                ? "BAD"
-                : `${formatSampleValue(latest)}${
-                    tag.engineering_unit ? ` ${tag.engineering_unit}` : ""
-                  }`
-              : "—"}
+            {formatQualitySampleLabel(latest, tag.engineering_unit)}
           </span>
         </span>
       </button>

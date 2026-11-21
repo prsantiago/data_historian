@@ -55,51 +55,74 @@ fn absolute_deadband_suppresses_noise_and_forwards_threshold_crossings() {
 
     // First sample always passes to establish baseline
     assert!(filter.should_forward(&sample_float("temp", 0, 70.0, QualityCode::Good)));
-    // Within deadband (|70.2 - 70.0| = 0.2 < 0.5) -> dropped
+    // Within deadband (|70.2 - 70.0| = 0.2 <= 0.5) -> dropped
     assert!(!filter.should_forward(&sample_float("temp", 1, 70.2, QualityCode::Good)));
-    // Still within deadband relative to last forwarded 70.0 (|70.49 - 70.0| < 0.5) -> dropped
-    assert!(!filter.should_forward(&sample_float("temp", 2, 70.49, QualityCode::Good)));
-    // Meets threshold (|70.5 - 70.0| = 0.5 >= 0.5) -> forwarded, baseline moves to 70.5
-    assert!(filter.should_forward(&sample_float("temp", 3, 70.5, QualityCode::Good)));
-    // Now relative to 70.5: 70.1 is delta 0.4 < 0.5 -> dropped
-    assert!(!filter.should_forward(&sample_float("temp", 4, 70.1, QualityCode::Good)));
-    // 69.9 is delta 0.6 >= 0.5 -> forwarded
+    // Exact boundary (|70.5 - 70.0| = 0.5 <= 0.5) -> MUST be suppressed
+    assert!(!filter.should_forward(&sample_float("temp", 2, 70.5, QualityCode::Good)));
+    // Strictly exceeds threshold (|70.51 - 70.0| = 0.51 > 0.5) -> forwarded, baseline moves to 70.51
+    assert!(filter.should_forward(&sample_float("temp", 3, 70.51, QualityCode::Good)));
+    // Exact negative boundary relative to 70.51: 70.01 is delta 0.50 <= 0.5 -> dropped
+    assert!(!filter.should_forward(&sample_float("temp", 4, 70.01, QualityCode::Good)));
+    // 69.9 is delta 0.61 > 0.5 -> forwarded
     assert!(filter.should_forward(&sample_float("temp", 5, 69.9, QualityCode::Good)));
-}
 
-#[test]
-fn percentage_deadband_scales_threshold_by_last_forwarded_value() {
-    let mut filter = DeadbandFilter::new();
+    // Integer Tag strict boundary check
     filter.set_tag_config(
         "rpm",
         TagFilterConfig {
-            mode: DeadbandMode::Percentage(5.0), // 5% of last forwarded value
+            mode: DeadbandMode::Absolute(10.0),
             heartbeat_interval_ms: 0,
         },
     );
-
-    // Baseline = 1000 -> 5% = 50
     assert!(filter.should_forward(&sample_int("rpm", 0, 1000, QualityCode::Good)));
-    // Delta = 49 < 50 -> dropped
-    assert!(!filter.should_forward(&sample_int("rpm", 1, 1049, QualityCode::Good)));
-    // Delta = 50 >= 50 -> forwarded; new baseline = 1050 (5% = 52.5)
-    assert!(filter.should_forward(&sample_int("rpm", 2, 1050, QualityCode::Good)));
-    // Delta = 52 < 52.5 -> dropped
-    assert!(!filter.should_forward(&sample_int("rpm", 3, 1102, QualityCode::Good)));
-    // Delta = 53 >= 52.5 -> forwarded
-    assert!(filter.should_forward(&sample_int("rpm", 4, 1103, QualityCode::Good)));
+    assert!(!filter.should_forward(&sample_int("rpm", 1, 1010, QualityCode::Good)));
+    assert!(filter.should_forward(&sample_int("rpm", 2, 1011, QualityCode::Good)));
+}
 
-    // Edge case: baseline = 0.0
+#[test]
+fn due_heartbeats_re_emits_last_baseline_sample_when_no_new_sample_arrives() {
+    let mut filter = DeadbandFilter::new();
     filter.set_tag_config(
-        "zero_tag",
+        "temp",
         TagFilterConfig {
-            mode: DeadbandMode::Percentage(5.0),
-            heartbeat_interval_ms: 0,
+            mode: DeadbandMode::Absolute(5.0),
+            heartbeat_interval_ms: 10_000,
         },
     );
-    assert!(filter.should_forward(&sample_float("zero_tag", 0, 0.0, QualityCode::Good)));
-    assert!(!filter.should_forward(&sample_float("zero_tag", 1, 0.0, QualityCode::Good)));
-    assert!(filter.should_forward(&sample_float("zero_tag", 2, 0.01, QualityCode::Good)));
+
+    let t0 = Utc.timestamp_opt(1_700_000_000, 0).unwrap();
+    let baseline = Sample {
+        tag_id: "temp".into(),
+        timestamp: t0,
+        value: SampleValue::Float(75.0),
+        quality_code: QualityCode::Good,
+        raw_status_code: Some(0),
+    };
+    assert!(filter.should_forward(&baseline));
+
+    // Before 10s have elapsed, no heartbeat is due.
+    assert!(filter
+        .due_heartbeats(t0 + Duration::milliseconds(9_999))
+        .is_empty());
+
+    // At 10s with no new Samples arriving, due_heartbeats emits the baseline Sample at `now`.
+    let t_hb1 = t0 + Duration::milliseconds(10_000);
+    let emitted = filter.due_heartbeats(t_hb1);
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].tag_id, "temp");
+    assert_eq!(emitted[0].timestamp, t_hb1);
+    assert_eq!(emitted[0].value, SampleValue::Float(75.0));
+    assert_eq!(emitted[0].quality_code, QualityCode::Good);
+    assert_eq!(emitted[0].raw_status_code, Some(0));
+
+    // Timer resets after emission; not due again until t0 + 20_000ms.
+    assert!(filter
+        .due_heartbeats(t0 + Duration::milliseconds(19_999))
+        .is_empty());
+    let t_hb2 = t0 + Duration::milliseconds(20_000);
+    let emitted2 = filter.due_heartbeats(t_hb2);
+    assert_eq!(emitted2.len(), 1);
+    assert_eq!(emitted2[0].timestamp, t_hb2);
 }
 
 #[test]

@@ -1232,7 +1232,7 @@ async fn export_csv_streams_valid_csv_with_iso_timestamps_asset_paths_units_and_
     );
     assert_eq!(
         lines[3],
-        "2026-03-15T09:30:10Z,PlantA/Reactor/Temp,0,°C,Bad"
+        "2026-03-15T09:30:10Z,PlantA/Reactor/Temp,,°C,Bad"
     );
 
     // Invalid params rejected with 400
