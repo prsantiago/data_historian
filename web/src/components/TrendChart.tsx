@@ -38,13 +38,14 @@ interface CrosshairReadout {
 }
 
 function createQualityOverlayPlugin(
-  chartData: PreparedChartData,
+  getChartData: () => PreparedChartData,
   scaleKeyBySeries: string[]
 ): uPlot.Plugin {
   return {
     hooks: {
       draw: [
         (u: uPlot) => {
+          const chartData = getChartData();
           const ctx = u.ctx;
           const { left, top, width: plotWidth, height: plotHeight } = u.bbox;
           const dpr = window.devicePixelRatio || 1;
@@ -235,6 +236,24 @@ export function TrendChart({
   onTimeRangeChangeRef.current = onTimeRangeChange;
 
   const prepared = useMemo(() => prepareChartData(seriesList), [seriesList]);
+  const preparedRef = useRef(prepared);
+  const seriesListRef = useRef(seriesList);
+  preparedRef.current = prepared;
+  seriesListRef.current = seriesList;
+
+  const structureKey = useMemo(
+    () =>
+      `${layoutMode}|${seriesList
+        .map(
+          (s) =>
+            `${s.tagId}:${s.label}:${s.engineeringUnit ?? ""}:${
+              s.interpolationMode ?? ""
+            }:${s.color}`
+        )
+        .join(",")}`,
+    [layoutMode, seriesList]
+  );
+
   const hasBadSpans = prepared.badSpans.length > 0;
   const hasUncertainSpans = prepared.uncertainSpans.length > 0;
 
@@ -274,50 +293,57 @@ export function TrendChart({
     container.innerHTML = "";
     setCrosshair(null);
 
-    if (seriesList.length === 0) {
+    const currentSeriesList = seriesListRef.current;
+    const currentPrepared = preparedRef.current;
+
+    if (currentSeriesList.length === 0) {
       return;
     }
 
     const width = Math.max(container.clientWidth, 320);
     const steppedPath = uPlot.paths.stepped?.({ align: 1 });
-    const startSec = timeRange.start.getTime() / 1000;
-    const endSec = timeRange.end.getTime() / 1000;
+    const getXRange = (): [number, number] => [
+      timeRangeRef.current.start.getTime() / 1000,
+      timeRangeRef.current.end.getTime() / 1000,
+    ];
 
     const updateCrosshairForIndex = (dataIdx: number | null | undefined) => {
+      const latestPrepared = preparedRef.current;
+      const latestSeries = seriesListRef.current;
       if (
         dataIdx === null ||
         dataIdx === undefined ||
         dataIdx < 0 ||
-        dataIdx >= prepared.timestamps.length
+        dataIdx >= latestPrepared.timestamps.length
       ) {
         setCrosshair(null);
         return;
       }
-      const tsSec = prepared.timestamps[dataIdx];
+      const tsSec = latestPrepared.timestamps[dataIdx];
       setCrosshair({
         tsSec,
-        values: seriesList.map((s, idx) => ({
+        values: latestSeries.map((s, idx) => ({
           tagId: s.tagId,
           label: s.label,
           color: s.color,
           engineeringUnit: s.engineeringUnit,
-          value: prepared.seriesValues[idx]?.[dataIdx],
-          quality: prepared.seriesQualities[idx]?.[dataIdx],
+          value: latestPrepared.seriesValues[idx]?.[dataIdx],
+          quality: latestPrepared.seriesQualities[idx]?.[dataIdx],
         })),
       });
     };
 
     if (layoutMode === "multi-y") {
       const data: uPlot.AlignedData = [
-        prepared.timestamps,
-        ...prepared.seriesValues,
+        currentPrepared.timestamps,
+        ...currentPrepared.seriesValues,
       ];
-      const yConfig = buildMultiYAxisConfig(seriesList);
+      const yConfig = buildMultiYAxisConfig(currentSeriesList);
 
       const scales: uPlot.Scales = {
         x: {
           time: true,
-          range: () => [startSec, endSec],
+          range: getXRange,
         },
       };
       for (const axis of yConfig.axes) {
@@ -345,7 +371,7 @@ export function TrendChart({
 
       const uplotSeries: uPlot.Series[] = [
         {},
-        ...seriesList.map((s, idx) => ({
+        ...currentSeriesList.map((s, idx) => ({
           label: s.engineeringUnit
             ? `${s.label} (${s.engineeringUnit})`
             : s.label,
@@ -363,7 +389,7 @@ export function TrendChart({
           ) => {
             const quality =
               dataIdx != null
-                ? prepared.seriesQualities[idx]?.[dataIdx]
+                ? preparedRef.current.seriesQualities[idx]?.[dataIdx]
                 : undefined;
             return formatLegendValue(rawValue, quality, s.engineeringUnit);
           },
@@ -387,7 +413,10 @@ export function TrendChart({
           ],
         },
         plugins: [
-          createQualityOverlayPlugin(prepared, yConfig.scaleKeyBySeries),
+          createQualityOverlayPlugin(
+            () => preparedRef.current,
+            yConfig.scaleKeyBySeries
+          ),
           createZoomPanPlugin(timeRangeRef, onTimeRangeChangeRef),
         ],
       };
@@ -399,26 +428,32 @@ export function TrendChart({
       const sync = uPlot.sync("trend-workspace-lanes");
       const createdPlots: uPlot[] = [];
 
-      seriesList.forEach((s, idx) => {
+      currentSeriesList.forEach((s, idx) => {
         const laneHost = document.createElement("div");
         laneHost.className =
           idx > 0 ? "mt-2 border-t border-slate-800/80 pt-2" : "";
         container.appendChild(laneHost);
 
-        const singlePrepared = prepareChartData([s]);
         const laneData: uPlot.AlignedData = [
-          prepared.timestamps,
-          prepared.seriesValues[idx],
+          currentPrepared.timestamps,
+          currentPrepared.seriesValues[idx],
         ];
-        const lanePreparedForOverlay: PreparedChartData = {
-          timestamps: prepared.timestamps,
-          seriesValues: [prepared.seriesValues[idx]],
-          seriesQualities: [prepared.seriesQualities[idx]],
-          badSpans: singlePrepared.badSpans,
-          uncertainSpans: singlePrepared.uncertainSpans,
+        const getLaneOverlayData = (): PreparedChartData => {
+          const latestPrepared = preparedRef.current;
+          return {
+            timestamps: latestPrepared.timestamps,
+            seriesValues: [latestPrepared.seriesValues[idx] ?? []],
+            seriesQualities: [latestPrepared.seriesQualities[idx] ?? []],
+            badSpans: latestPrepared.badSpans.filter(
+              (b) => b.seriesIndex === idx
+            ),
+            uncertainSpans: latestPrepared.uncertainSpans.filter(
+              (b) => b.seriesIndex === idx
+            ),
+          };
         };
 
-        const isBottomLane = idx === seriesList.length - 1;
+        const isBottomLane = idx === currentSeriesList.length - 1;
         const opts: uPlot.Options = {
           width,
           height: 165,
@@ -432,7 +467,7 @@ export function TrendChart({
           scales: {
             x: {
               time: true,
-              range: () => [startSec, endSec],
+              range: getXRange,
             },
             y: { auto: true },
           },
@@ -473,7 +508,7 @@ export function TrendChart({
               ) => {
                 const quality =
                   dataIdx != null
-                    ? prepared.seriesQualities[idx]?.[dataIdx]
+                    ? preparedRef.current.seriesQualities[idx]?.[dataIdx]
                     : undefined;
                 return formatLegendValue(rawValue, quality, s.engineeringUnit);
               },
@@ -487,7 +522,7 @@ export function TrendChart({
             ],
           },
           plugins: [
-            createQualityOverlayPlugin(lanePreparedForOverlay, ["y"]),
+            createQualityOverlayPlugin(getLaneOverlayData, ["y"]),
             createZoomPanPlugin(timeRangeRef, onTimeRangeChangeRef),
           ],
         };
@@ -506,7 +541,29 @@ export function TrendChart({
       }
       plotsRef.current = [];
     };
-  }, [seriesList, layoutMode, timeRange, prepared]);
+  }, [structureKey, layoutMode]);
+
+  // Smooth in-place uPlot data & X-axis update for Live Sample streaming without tearing down Canvas.
+  useEffect(() => {
+    const plots = plotsRef.current;
+    if (plots.length === 0) return;
+
+    if (layoutMode === "multi-y") {
+      const data: uPlot.AlignedData = [
+        prepared.timestamps,
+        ...prepared.seriesValues,
+      ];
+      plots[0].setData(data, true);
+    } else {
+      plots.forEach((plot, idx) => {
+        const laneData: uPlot.AlignedData = [
+          prepared.timestamps,
+          prepared.seriesValues[idx] ?? [],
+        ];
+        plot.setData(laneData, true);
+      });
+    }
+  }, [prepared, timeRange, layoutMode]);
 
   if (seriesList.length === 0) {
     return (

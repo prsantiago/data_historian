@@ -219,3 +219,23 @@ pub struct CollectorHealth {
     #[serde(default)]
     pub evicted_samples: u64,
 }
+
+/// Subscription control message sent by a WebSocket client to `/api/v1/ws`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsClientMessage {
+    SubscribeTags { tag_ids: Vec<TagId> },
+    UnsubscribeTags { tag_ids: Vec<TagId> },
+    SubscribeAllTags,
+    UnsubscribeAllTags,
+    SubscribeCollectors,
+    UnsubscribeCollectors,
+}
+
+/// Real-time push event sent by the Historian Server over `/api/v1/ws`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WsServerMessage {
+    Samples { samples: Vec<Sample> },
+    CollectorHealth { collector: CollectorHealth },
+}

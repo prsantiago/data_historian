@@ -95,6 +95,31 @@ export interface CollectorHealth {
   evicted_samples: number;
 }
 
+export type WsClientMessage =
+  | { type: "subscribe_tags"; tag_ids: string[] }
+  | { type: "unsubscribe_tags"; tag_ids: string[] }
+  | { type: "subscribe_all_tags" }
+  | { type: "unsubscribe_all_tags" }
+  | { type: "subscribe_collectors" }
+  | { type: "unsubscribe_collectors" };
+
+export type WsServerMessage =
+  | { type: "samples"; samples: Sample[] }
+  | { type: "collector_health"; collector: CollectorHealth };
+
+export function buildWebSocketUrl(locationLike?: {
+  protocol: string;
+  host: string;
+}): string {
+  const loc =
+    locationLike ??
+    (typeof window !== "undefined"
+      ? window.location
+      : { protocol: "http:", host: "127.0.0.1:8080" });
+  const wsProto = loc.protocol === "https:" ? "wss:" : "ws:";
+  return `${wsProto}//${loc.host}/api/v1/ws`;
+}
+
 export function sampleValueToNumber(val: SampleValue): number | null {
   switch (val.type) {
     case "float":
