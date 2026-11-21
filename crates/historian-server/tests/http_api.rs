@@ -968,6 +968,290 @@ async fn asset_tree_exposes_latest_quality_code_per_tag() {
 }
 
 #[tokio::test]
+async fn query_series_respects_max_buckets_threshold_and_preserves_spikes() {
+    let app = test_app();
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 10, 0, 0, 0).unwrap();
+    let total = 200usize;
+    let spike_idx = 83usize;
+    let bad_idx = 120usize;
+
+    let samples: Vec<Sample> = (0..total)
+        .map(|i| {
+            let ts = t0 + Duration::minutes((i as i64) * 15);
+            let (val, quality) = if i == spike_idx {
+                (495.0, QualityCode::Good)
+            } else if i == bad_idx {
+                (-9999.0, QualityCode::Bad)
+            } else {
+                (50.0 + (i % 10) as f64, QualityCode::Good)
+            };
+            Sample {
+                tag_id: "kiln-temp".to_string(),
+                timestamp: ts,
+                value: SampleValue::Float(val),
+                quality_code: quality,
+                raw_status_code: None,
+            }
+        })
+        .collect();
+
+    let end = t0 + Duration::minutes(((total - 1) as i64) * 15);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&IngestBatchRequest { samples }).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let start_str = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let end_str = end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    // Under threshold (max_buckets=100 -> 400 >= 200) returns raw Samples
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/query/series?tag_ids=kiln-temp&start={start_str}&end={end_str}&max_buckets=100"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let raw_resp: SeriesQueryResponse = serde_json::from_slice(&body).unwrap();
+    assert!(!raw_resp.series[0].downsampled);
+    assert_eq!(raw_resp.series[0].samples.len(), total);
+
+    // Over threshold (max_buckets=10 -> 40 < 200) returns Downsampling Buckets with spike preserved
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/query/series?tag_ids=kiln-temp&start={start_str}&end={end_str}&max_buckets=10"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let bucketed_resp: SeriesQueryResponse = serde_json::from_slice(&body).unwrap();
+    let s = &bucketed_resp.series[0];
+    assert!(s.downsampled);
+    assert!(s.samples.len() < total);
+    let spike_ts = t0 + Duration::minutes((spike_idx as i64) * 15);
+    assert!(s
+        .samples
+        .iter()
+        .any(|p| p.timestamp == spike_ts && p.value == SampleValue::Float(495.0)));
+    assert!(s
+        .samples
+        .iter()
+        .any(|p| p.quality_code == QualityCode::Bad));
+    assert_eq!(s.summary.max, Some(495.0));
+    assert_eq!(s.summary.min, Some(50.0));
+    assert_eq!(s.summary.bad_count, 1);
+
+    // max_buckets=0 rejected with 400 Bad Request
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/query/series?tag_ids=kiln-temp&start={start_str}&end={end_str}&max_buckets=0"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn export_csv_streams_valid_csv_with_iso_timestamps_asset_paths_units_and_quality_codes() {
+    let app = test_app();
+
+    let temp_tag = Tag {
+        id: "reactor-temp".to_string(),
+        name: "Reactor Temp".to_string(),
+        asset_id: None,
+        asset_path: "PlantA/Reactor/Temp".to_string(),
+        engineering_unit: "°C".to_string(),
+        data_type: DataType::Float,
+        interpolation_mode: InterpolationMode::Linear,
+        deadband: 0.1,
+        heartbeat_interval_ms: 5_000,
+        source_address: "ns=2;s=Reactor.Temp".to_string(),
+    };
+    let status_tag = Tag {
+        id: "reactor-status".to_string(),
+        name: "Reactor Status".to_string(),
+        asset_id: None,
+        asset_path: "PlantA/Reactor/Status".to_string(),
+        engineering_unit: "".to_string(),
+        data_type: DataType::String,
+        interpolation_mode: InterpolationMode::Step,
+        deadband: 0.0,
+        heartbeat_interval_ms: 10_000,
+        source_address: "ns=2;s=Reactor.Status".to_string(),
+    };
+
+    for tag in [&temp_tag, &status_tag] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(tag).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let t0 = Utc.with_ymd_and_hms(2026, 3, 15, 9, 30, 0).unwrap();
+    let t1 = t0 + Duration::seconds(5);
+    let t2 = t0 + Duration::seconds(10);
+
+    let batch = IngestBatchRequest {
+        samples: vec![
+            Sample {
+                tag_id: "reactor-temp".to_string(),
+                timestamp: t0,
+                value: SampleValue::Float(182.5),
+                quality_code: QualityCode::Good,
+                raw_status_code: None,
+            },
+            Sample {
+                tag_id: "reactor-status".to_string(),
+                timestamp: t1,
+                value: SampleValue::String("FAULT, \"HIGH\"".to_string()),
+                quality_code: QualityCode::Uncertain,
+                raw_status_code: Some(0x4000_0000),
+            },
+            Sample {
+                tag_id: "reactor-temp".to_string(),
+                timestamp: t2,
+                value: SampleValue::Float(0.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8000_0000),
+            },
+        ],
+    };
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&batch).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let start_str = t0.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let end_str = t2.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/export/csv?tag_ids=reactor-temp,reactor-status&start={start_str}&end={end_str}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let content_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(content_type.starts_with("text/csv"));
+
+    let content_disp = res
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(content_disp.contains("attachment"));
+    assert!(content_disp.contains(".csv"));
+
+    let body = String::from_utf8(
+        axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+
+    let lines: Vec<&str> = body.lines().collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0],
+        "timestamp,asset_path,value,engineering_unit,quality_code"
+    );
+    assert_eq!(
+        lines[1],
+        "2026-03-15T09:30:00Z,PlantA/Reactor/Temp,182.5,°C,Good"
+    );
+    assert_eq!(
+        lines[2],
+        "2026-03-15T09:30:05Z,PlantA/Reactor/Status,\"FAULT, \"\"HIGH\"\"\",,Uncertain"
+    );
+    assert_eq!(
+        lines[3],
+        "2026-03-15T09:30:10Z,PlantA/Reactor/Temp,0,°C,Bad"
+    );
+
+    // Invalid params rejected with 400
+    let bad_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!(
+                    "/api/v1/export/csv?tag_ids=&start={start_str}&end={end_str}"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn collector_heartbeat_registers_health_and_marks_stale_collectors_offline() {
     let store = Arc::new(InMemoryStore::new());
     let state = AppState {

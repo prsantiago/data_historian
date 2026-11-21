@@ -168,6 +168,8 @@ pub struct TagSeries {
     pub tag_id: TagId,
     pub samples: Vec<Sample>,
     #[serde(default)]
+    pub downsampled: bool,
+    #[serde(default)]
     pub summary: SeriesSummary,
     #[serde(default)]
     pub quality_spans: Vec<QualitySpan>,

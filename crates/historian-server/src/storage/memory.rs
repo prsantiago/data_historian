@@ -3,9 +3,12 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use shared::{Asset, AssetId, CollectorHealth, CollectorId, Sample, Tag, TagId};
+use shared::{Asset, AssetId, CollectorHealth, CollectorId, QualityCode, Sample, Tag, TagId};
 
-use super::{MetadataStore, StorageError, TimeSeriesStore};
+use super::{
+    bucket_width_micros, compute_quality_spans, compute_series_summary, DownsampledSeries,
+    MetadataStore, StorageError, TimeSeriesStore, M4_POINTS_PER_BUCKET,
+};
 
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
@@ -74,6 +77,117 @@ impl TimeSeriesStore for InMemoryStore {
         };
 
         Ok(series.range(start..=end).map(|(_, s)| s.clone()).collect())
+    }
+
+    async fn query_series(
+        &self,
+        tag_id: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        max_buckets: Option<usize>,
+    ) -> Result<DownsampledSeries, StorageError> {
+        if max_buckets == Some(0) {
+            return Err(StorageError::InvalidInput(
+                "max_buckets must be >= 1".to_string(),
+            ));
+        }
+
+        let raw = self.query_raw_samples(tag_id, start, end).await?;
+        let summary = compute_series_summary(&raw);
+        let quality_spans = compute_quality_spans(&raw);
+
+        let Some(max_b) = max_buckets else {
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        };
+
+        if raw.len() <= max_b.saturating_mul(M4_POINTS_PER_BUCKET) {
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        }
+
+        let Some(width_us) = bucket_width_micros(start, end, max_b) else {
+            return Ok(DownsampledSeries {
+                samples: raw,
+                downsampled: false,
+                summary,
+                quality_spans,
+            });
+        };
+
+        #[derive(Default)]
+        struct BucketAcc<'a> {
+            first_valid: Option<&'a Sample>,
+            last_valid: Option<&'a Sample>,
+            min_valid: Option<(f64, &'a Sample)>,
+            max_valid: Option<(f64, &'a Sample)>,
+            first_bad: Option<&'a Sample>,
+            last_bad: Option<&'a Sample>,
+        }
+
+        let max_bucket_idx = (max_b - 1) as i64;
+        let mut buckets: BTreeMap<i64, BucketAcc<'_>> = BTreeMap::new();
+
+        for sample in &raw {
+            let offset_us = (sample.timestamp - start).num_microseconds().unwrap_or(0).max(0);
+            let bucket_idx = (offset_us / width_us).min(max_bucket_idx);
+            let acc = buckets.entry(bucket_idx).or_default();
+
+            if sample.quality_code == QualityCode::Bad {
+                if acc.first_bad.is_none() {
+                    acc.first_bad = Some(sample);
+                }
+                acc.last_bad = Some(sample);
+            } else {
+                if acc.first_valid.is_none() {
+                    acc.first_valid = Some(sample);
+                }
+                acc.last_valid = Some(sample);
+
+                if let Some(v) = sample.value.as_f64().filter(|v| v.is_finite()) {
+                    if acc.min_valid.map_or(true, |(cur, _)| v < cur) {
+                        acc.min_valid = Some((v, sample));
+                    }
+                    if acc.max_valid.map_or(true, |(cur, _)| v > cur) {
+                        acc.max_valid = Some((v, sample));
+                    }
+                }
+            }
+        }
+
+        let mut selected: BTreeMap<DateTime<Utc>, Sample> = BTreeMap::new();
+        for acc in buckets.into_values() {
+            for candidate in [
+                acc.first_valid,
+                acc.last_valid,
+                acc.min_valid.map(|(_, s)| s),
+                acc.max_valid.map(|(_, s)| s),
+                acc.first_bad,
+                acc.last_bad,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                selected
+                    .entry(candidate.timestamp)
+                    .or_insert_with(|| candidate.clone());
+            }
+        }
+
+        Ok(DownsampledSeries {
+            samples: selected.into_values().collect(),
+            downsampled: true,
+            summary,
+            quality_spans,
+        })
     }
 
     async fn query_latest_samples(
