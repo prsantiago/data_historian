@@ -1,6 +1,18 @@
-import { useCallback, useEffect, useState } from "react";
-import { fetchSeries, fetchTags, Sample, Tag } from "./api";
-import { TrendChart } from "./components/TrendChart";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AssetTreeNode,
+  AssetTreeResponse,
+  fetchAssetTree,
+  fetchMultipleSeries,
+  formatSampleValue,
+  Sample,
+  TagWithLatest,
+} from "./api";
+import { AssetExplorer } from "./components/AssetExplorer";
+import { SystemConfigView } from "./components/SystemConfigView";
+import { PlottedSeries, TrendChart } from "./components/TrendChart";
+
+type ActiveView = "trends" | "config";
 
 type RangePreset = {
   label: string;
@@ -14,199 +26,297 @@ const RANGE_PRESETS: RangePreset[] = [
   { label: "7d", minutes: 60 * 24 * 7 },
 ];
 
-function formatSampleValue(sample: Sample): string {
-  switch (sample.value.type) {
-    case "float":
-      return sample.value.value.toFixed(2);
-    case "integer":
-      return String(sample.value.value);
-    case "boolean":
-      return sample.value.value ? "TRUE" : "FALSE";
-    case "string":
-      return sample.value.value;
+const SERIES_PALETTE = [
+  "#38bdf8", // sky
+  "#34d399", // emerald
+  "#fbbf24", // amber
+  "#f472b6", // pink
+  "#a78bfa", // violet
+  "#fb7185", // rose
+  "#2dd4bf", // teal
+  "#f97316", // orange
+];
+
+function collectAllTags(tree: AssetTreeResponse): TagWithLatest[] {
+  const result: TagWithLatest[] = [];
+  const visit = (node: AssetTreeNode) => {
+    for (const tag of node.tags) {
+      result.push(tag);
+    }
+    for (const child of node.children) {
+      visit(child);
+    }
+  };
+  for (const root of tree.assets) {
+    visit(root);
   }
+  for (const tag of tree.unassigned_tags ?? []) {
+    result.push(tag);
+  }
+  return result;
 }
 
 export function App() {
-  const [tags, setTags] = useState<Tag[]>([]);
-  const [tagId, setTagId] = useState<string>("reactor-temp");
+  const [activeView, setActiveView] = useState<ActiveView>("trends");
+  const [tree, setTree] = useState<AssetTreeResponse>({
+    assets: [],
+    unassigned_tags: [],
+  });
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [rangeMinutes, setRangeMinutes] = useState<number>(60);
-  const [samples, setSamples] = useState<Sample[]>([]);
-  const [loading, setLoading] = useState<boolean>(false);
+  const [samplesByTag, setSamplesByTag] = useState<Record<string, Sample[]>>(
+    {}
+  );
+  const [loadingTree, setLoadingTree] = useState<boolean>(false);
+  const [loadingSeries, setLoadingSeries] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetchTags()
-      .then((loadedTags) => {
-        setTags(loadedTags);
-        if (loadedTags.length > 0) {
-          setTagId(loadedTags[0].id);
+  const allTags = useMemo(() => collectAllTags(tree), [tree]);
+  const tagMap = useMemo(() => {
+    const map = new Map<string, TagWithLatest>();
+    for (const tag of allTags) {
+      map.set(tag.id, tag);
+    }
+    return map;
+  }, [allTags]);
+
+  const tagColors = useMemo(() => {
+    const colors: Record<string, string> = {};
+    selectedTagIds.forEach((id, idx) => {
+      colors[id] = SERIES_PALETTE[idx % SERIES_PALETTE.length];
+    });
+    return colors;
+  }, [selectedTagIds]);
+
+  const loadAssetTree = useCallback(async () => {
+    setLoadingTree(true);
+    try {
+      const loaded = await fetchAssetTree();
+      setTree(loaded);
+      const availableIds = new Set(collectAllTags(loaded).map((t) => t.id));
+      setSelectedTagIds((prev) => {
+        const kept = prev.filter((id) => availableIds.has(id));
+        if (kept.length > 0) {
+          return kept;
         }
-      })
-      .catch(() => {
-        // Tags endpoint may be empty on first launch; allow manual Tag ID entry.
+        const firstTag = collectAllTags(loaded)[0];
+        return firstTag ? [firstTag.id] : [];
       });
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load Asset tree"
+      );
+    } finally {
+      setLoadingTree(false);
+    }
   }, []);
 
+  useEffect(() => {
+    void loadAssetTree();
+  }, [loadAssetTree]);
+
   const loadSeries = useCallback(async () => {
-    const trimmed = tagId.trim();
-    if (!trimmed) return;
-    setLoading(true);
+    if (selectedTagIds.length === 0) {
+      setSamplesByTag({});
+      return;
+    }
+    setLoadingSeries(true);
     setError(null);
     try {
       const end = new Date();
       const start = new Date(end.getTime() - rangeMinutes * 60_000);
-      const result = await fetchSeries(trimmed, start, end);
-      setSamples(result.samples);
+      const results = await fetchMultipleSeries(selectedTagIds, start, end);
+      const next: Record<string, Sample[]> = {};
+      for (const s of results) {
+        next[s.tag_id] = s.samples;
+      }
+      setSamplesByTag(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Samples");
     } finally {
-      setLoading(false);
+      setLoadingSeries(false);
     }
-  }, [tagId, rangeMinutes]);
+  }, [selectedTagIds, rangeMinutes]);
 
   useEffect(() => {
-    void loadSeries();
-  }, [loadSeries]);
+    if (activeView === "trends") {
+      void loadSeries();
+    }
+  }, [activeView, loadSeries]);
 
-  const activeTag = tags.find((t) => t.id === tagId);
-  const latestSample = samples.length > 0 ? samples[samples.length - 1] : null;
+  const handleToggleTag = (tagId: string) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(tagId)
+        ? prev.filter((id) => id !== tagId)
+        : [...prev, tagId]
+    );
+  };
+
+  const plottedSeries: PlottedSeries[] = useMemo(() => {
+    return selectedTagIds.map((tagId, idx) => {
+      const meta = tagMap.get(tagId);
+      return {
+        tagId,
+        label: meta?.name ?? tagId,
+        engineeringUnit: meta?.engineering_unit || undefined,
+        interpolationMode: meta?.interpolation_mode ?? "linear",
+        color: SERIES_PALETTE[idx % SERIES_PALETTE.length],
+        samples: samplesByTag[tagId] ?? [],
+      };
+    });
+  }, [selectedTagIds, tagMap, samplesByTag]);
+
+  const totalSamples = plottedSeries.reduce(
+    (acc, s) => acc + s.samples.length,
+    0
+  );
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-4">
-        <div className="mx-auto flex max-w-6xl items-center justify-between">
+      <header className="border-b border-slate-800 bg-slate-900/80 px-6 py-3">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-4">
           <div className="flex items-center gap-3">
             <span className="inline-block h-2.5 w-2.5 rounded-full bg-sky-400" />
-            <h1 className="text-lg font-semibold tracking-tight">
+            <h1 className="text-base font-semibold tracking-tight">
               Data Historian
             </h1>
-            <span className="rounded bg-slate-800 px-2 py-0.5 text-xs font-medium text-slate-300">
+          </div>
+
+          <nav className="flex rounded-md border border-slate-700 bg-slate-950 p-0.5 text-xs font-medium">
+            <button
+              type="button"
+              onClick={() => setActiveView("trends")}
+              className={`rounded px-3 py-1.5 transition ${
+                activeView === "trends"
+                  ? "bg-sky-500 text-slate-950"
+                  : "text-slate-300 hover:bg-slate-800"
+              }`}
+            >
               Trend Workspace
-            </span>
-          </div>
-          <div className="text-xs text-slate-400">
-            OT Time-Series Visualizer
-          </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView("config")}
+              className={`rounded px-3 py-1.5 transition ${
+                activeView === "config"
+                  ? "bg-sky-500 text-slate-950"
+                  : "text-slate-300 hover:bg-slate-800"
+              }`}
+            >
+              System Health &amp; Config
+            </button>
+          </nav>
         </div>
       </header>
 
-      <main className="mx-auto max-w-6xl space-y-5 px-6 py-6">
-        <section className="flex flex-wrap items-end justify-between gap-4 rounded-lg border border-slate-800 bg-slate-900/60 p-4">
-          <div className="flex flex-wrap items-end gap-4">
-            <div>
-              <label
-                htmlFor="tag-id-input"
-                className="mb-1 block text-xs font-medium uppercase tracking-wider text-slate-400"
-              >
-                Tag ID
-              </label>
-              <input
-                id="tag-id-input"
-                type="text"
-                value={tagId}
-                onChange={(e) => setTagId(e.target.value)}
-                list="available-tags"
-                className="w-64 rounded border border-slate-700 bg-slate-950 px-3 py-1.5 text-sm text-slate-100 focus:border-sky-500 focus:outline-none"
-                placeholder="e.g. reactor-temp"
+      <main className="mx-auto max-w-7xl px-6 py-5">
+        {activeView === "trends" ? (
+          <div className="grid grid-cols-1 gap-5 lg:grid-cols-[300px_1fr]">
+            <div className="min-h-[480px] lg:max-h-[calc(100vh-110px)]">
+              <AssetExplorer
+                tree={tree}
+                selectedTagIds={selectedTagIds}
+                tagColors={tagColors}
+                onToggleTag={handleToggleTag}
+                onRefresh={() => void loadAssetTree()}
+                loading={loadingTree}
               />
-              <datalist id="available-tags">
-                {tags.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.asset_path}
-                  </option>
-                ))}
-              </datalist>
             </div>
 
-            <div>
-              <span className="mb-1 block text-xs font-medium uppercase tracking-wider text-slate-400">
-                Time Range
-              </span>
-              <div className="flex rounded border border-slate-700 bg-slate-950 p-0.5">
-                {RANGE_PRESETS.map((preset) => (
+            <div className="space-y-4">
+              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3">
+                <div className="flex flex-wrap items-center gap-3">
+                  <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                    Time Range
+                  </span>
+                  <div className="flex rounded border border-slate-700 bg-slate-950 p-0.5">
+                    {RANGE_PRESETS.map((preset) => (
+                      <button
+                        key={preset.label}
+                        type="button"
+                        onClick={() => setRangeMinutes(preset.minutes)}
+                        className={`rounded px-3 py-1 text-xs font-medium transition ${
+                          rangeMinutes === preset.minutes
+                            ? "bg-sky-500 text-slate-950"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-slate-400">
+                    {totalSamples} Sample{totalSamples === 1 ? "" : "s"}
+                  </span>
                   <button
-                    key={preset.label}
                     type="button"
-                    onClick={() => setRangeMinutes(preset.minutes)}
-                    className={`rounded px-3 py-1 text-xs font-medium transition ${
-                      rangeMinutes === preset.minutes
-                        ? "bg-sky-500 text-slate-950"
-                        : "text-slate-300 hover:bg-slate-800"
-                    }`}
+                    onClick={() => {
+                      void loadAssetTree();
+                      void loadSeries();
+                    }}
+                    disabled={loadingSeries}
+                    className="rounded bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
                   >
-                    {preset.label}
+                    {loadingSeries ? "Loading..." : "Refresh"}
                   </button>
-                ))}
-              </div>
+                </div>
+              </section>
+
+              {error && (
+                <div className="rounded-lg border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
+                  {error}
+                </div>
+              )}
+
+              {selectedTagIds.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {selectedTagIds.map((tagId) => {
+                    const meta = tagMap.get(tagId);
+                    const latest = meta?.latest_sample;
+                    const color = tagColors[tagId] ?? "#38bdf8";
+                    return (
+                      <span
+                        key={tagId}
+                        className="inline-flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-1 text-xs"
+                      >
+                        <span
+                          className="h-2 w-2 rounded-full"
+                          style={{ backgroundColor: color }}
+                        />
+                        <span className="font-medium text-slate-100">
+                          {meta?.name ?? tagId}
+                        </span>
+                        {latest && (
+                          <span className="font-mono text-slate-300">
+                            {formatSampleValue(latest)}
+                            {meta?.engineering_unit
+                              ? ` ${meta.engineering_unit}`
+                              : ""}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleToggleTag(tagId)}
+                          aria-label={`Remove ${meta?.name ?? tagId} from chart`}
+                          className="ml-0.5 text-slate-400 hover:text-slate-100"
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              <TrendChart seriesList={plottedSeries} />
             </div>
           </div>
-
-          <button
-            type="button"
-            onClick={() => void loadSeries()}
-            disabled={loading}
-            className="rounded bg-sky-500 px-4 py-1.5 text-sm font-medium text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
-          >
-            {loading ? "Loading..." : "Refresh"}
-          </button>
-        </section>
-
-        {error && (
-          <div className="rounded-lg border border-rose-800 bg-rose-950/60 px-4 py-3 text-sm text-rose-200">
-            {error}
-          </div>
+        ) : (
+          <SystemConfigView onMetadataChanged={() => void loadAssetTree()} />
         )}
-
-        <section className="space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-            <div>
-              <span className="font-medium text-slate-200">
-                {activeTag ? `${activeTag.name} (${activeTag.asset_path})` : tagId}
-              </span>
-              <span className="ml-3">{samples.length} Samples</span>
-            </div>
-            {latestSample && (
-              <div className="flex items-center gap-3">
-                <span>
-                  Last:{" "}
-                  <strong className="text-slate-100">
-                    {formatSampleValue(latestSample)}
-                    {activeTag?.engineering_unit
-                      ? ` ${activeTag.engineering_unit}`
-                      : ""}
-                  </strong>
-                </span>
-                <span
-                  className={`rounded px-2 py-0.5 font-medium ${
-                    latestSample.quality_code === "Good"
-                      ? "bg-emerald-950 text-emerald-300"
-                      : latestSample.quality_code === "Uncertain"
-                      ? "bg-amber-950 text-amber-300"
-                      : "bg-rose-950 text-rose-300"
-                  }`}
-                >
-                  {latestSample.quality_code}
-                </span>
-              </div>
-            )}
-          </div>
-
-          <TrendChart
-            tagLabel={activeTag?.name ?? tagId}
-            engineeringUnit={activeTag?.engineering_unit}
-            samples={samples}
-          />
-
-          {!loading && samples.length === 0 && (
-            <p className="text-xs text-slate-400">
-              No Samples found for <code className="text-slate-200">{tagId}</code>{" "}
-              in the selected window. Ingest Samples via{" "}
-              <code className="text-slate-200">POST /api/v1/ingest</code> and
-              click Refresh.
-            </p>
-          )}
-        </section>
       </main>
     </div>
   );

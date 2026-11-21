@@ -1,8 +1,9 @@
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -10,7 +11,10 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use shared::{IngestBatchRequest, IngestBatchResponse, SeriesQueryResponse, Tag, TagSeries};
+use shared::{
+    Asset, AssetId, AssetTreeNode, AssetTreeResponse, IngestBatchRequest, IngestBatchResponse,
+    Sample, SeriesQueryResponse, Tag, TagId, TagSeries, TagWithLatest,
+};
 use tower_http::{
     cors::CorsLayer,
     decompression::RequestDecompressionLayer,
@@ -33,6 +37,7 @@ struct ErrorResponse {
 
 enum ApiError {
     BadRequest(String),
+    NotFound(String),
     Storage(StorageError),
 }
 
@@ -42,13 +47,24 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(msg) => {
                 (StatusCode::BAD_REQUEST, Json(ErrorResponse { error: msg })).into_response()
             }
-            ApiError::Storage(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    error: err.to_string(),
-                }),
-            )
-                .into_response(),
+            ApiError::NotFound(msg) => {
+                (StatusCode::NOT_FOUND, Json(ErrorResponse { error: msg })).into_response()
+            }
+            ApiError::Storage(err) => {
+                let status = match &err {
+                    StorageError::Conflict(_) => StatusCode::CONFLICT,
+                    StorageError::NotFound(_) => StatusCode::NOT_FOUND,
+                    StorageError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+                    StorageError::Backend(_) => StatusCode::INTERNAL_SERVER_ERROR,
+                };
+                (
+                    status,
+                    Json(ErrorResponse {
+                        error: err.to_string(),
+                    }),
+                )
+                    .into_response()
+            }
         }
     }
 }
@@ -123,6 +139,170 @@ async fn query_series(
     Ok(Json(SeriesQueryResponse { series }))
 }
 
+fn validate_asset(asset: &Asset) -> Result<(), ApiError> {
+    if asset.id.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "asset.id must not be empty".to_string(),
+        ));
+    }
+    if asset.name.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "asset.name must not be empty".to_string(),
+        ));
+    }
+    if asset.asset_path.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "asset.asset_path must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_tag(tag: &Tag) -> Result<(), ApiError> {
+    if tag.id.trim().is_empty() {
+        return Err(ApiError::BadRequest("tag.id must not be empty".to_string()));
+    }
+    if tag.name.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "tag.name must not be empty".to_string(),
+        ));
+    }
+    if tag.asset_path.trim().is_empty() {
+        return Err(ApiError::BadRequest(
+            "tag.asset_path must not be empty".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+async fn list_assets(State(state): State<AppState>) -> Result<Json<Vec<Asset>>, ApiError> {
+    let assets = state.metadata_store.list_assets().await?;
+    Ok(Json(assets))
+}
+
+async fn create_asset(
+    State(state): State<AppState>,
+    Json(asset): Json<Asset>,
+) -> Result<(StatusCode, Json<Asset>), ApiError> {
+    validate_asset(&asset)?;
+    let created = state.metadata_store.create_asset(&asset).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_asset(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Asset>, ApiError> {
+    let asset = state
+        .metadata_store
+        .get_asset(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("asset '{id}' not found")))?;
+    Ok(Json(asset))
+}
+
+async fn update_asset(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut asset): Json<Asset>,
+) -> Result<Json<Asset>, ApiError> {
+    asset.id = id;
+    validate_asset(&asset)?;
+    let updated = state.metadata_store.update_asset(&asset).await?;
+    Ok(Json(updated))
+}
+
+async fn delete_asset(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = state.metadata_store.delete_asset(&id).await?;
+    if !deleted {
+        return Err(ApiError::NotFound(format!("asset '{id}' not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn build_asset_node(
+    asset: &Asset,
+    children_by_parent: &HashMap<Option<AssetId>, Vec<Asset>>,
+    tags_by_asset: &HashMap<AssetId, Vec<TagWithLatest>>,
+) -> AssetTreeNode {
+    let children = children_by_parent
+        .get(&Some(asset.id.clone()))
+        .map(|kids| {
+            kids.iter()
+                .map(|child| build_asset_node(child, children_by_parent, tags_by_asset))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tags = tags_by_asset.get(&asset.id).cloned().unwrap_or_default();
+
+    AssetTreeNode {
+        asset: asset.clone(),
+        children,
+        tags,
+    }
+}
+
+async fn get_asset_tree(
+    State(state): State<AppState>,
+) -> Result<Json<AssetTreeResponse>, ApiError> {
+    let assets = state.metadata_store.list_assets().await?;
+    let tags = state.metadata_store.list_tags().await?;
+
+    let tag_ids: Vec<TagId> = tags.iter().map(|t| t.id.clone()).collect();
+    let latest_map: HashMap<TagId, Sample> = state.ts_store.query_latest_samples(&tag_ids).await?;
+
+    let asset_id_by_path: HashMap<&str, &str> = assets
+        .iter()
+        .map(|a| (a.asset_path.as_str(), a.id.as_str()))
+        .collect();
+
+    let mut children_by_parent: HashMap<Option<AssetId>, Vec<Asset>> = HashMap::new();
+    for asset in &assets {
+        children_by_parent
+            .entry(asset.parent_id.clone())
+            .or_default()
+            .push(asset.clone());
+    }
+
+    let mut tags_by_asset: HashMap<AssetId, Vec<TagWithLatest>> = HashMap::new();
+    let mut unassigned_tags: Vec<TagWithLatest> = Vec::new();
+
+    for tag in tags {
+        let latest_sample = latest_map.get(&tag.id).cloned();
+        let resolved_asset_id = tag.asset_id.clone().or_else(|| {
+            tag.asset_path
+                .rsplit_once('/')
+                .and_then(|(parent_path, _)| asset_id_by_path.get(parent_path).map(|s| (*s).to_string()))
+        });
+
+        let enriched = TagWithLatest { tag, latest_sample };
+        if let Some(asset_id) = resolved_asset_id {
+            tags_by_asset.entry(asset_id).or_default().push(enriched);
+        } else {
+            unassigned_tags.push(enriched);
+        }
+    }
+
+    let roots = children_by_parent
+        .get(&None)
+        .map(|root_assets| {
+            root_assets
+                .iter()
+                .map(|root| build_asset_node(root, &children_by_parent, &tags_by_asset))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(Json(AssetTreeResponse {
+        assets: roots,
+        unassigned_tags,
+    }))
+}
+
 async fn list_tags(State(state): State<AppState>) -> Result<Json<Vec<Tag>>, ApiError> {
     let tags = state.metadata_store.list_tags().await?;
     Ok(Json(tags))
@@ -132,11 +312,51 @@ async fn upsert_tag(
     State(state): State<AppState>,
     Json(tag): Json<Tag>,
 ) -> Result<Json<Tag>, ApiError> {
-    if tag.id.trim().is_empty() {
-        return Err(ApiError::BadRequest("tag.id must not be empty".to_string()));
-    }
+    validate_tag(&tag)?;
     let saved = state.metadata_store.upsert_tag(&tag).await?;
     Ok(Json(saved))
+}
+
+async fn get_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<TagWithLatest>, ApiError> {
+    let tag = state
+        .metadata_store
+        .get_tag(&id)
+        .await?
+        .ok_or_else(|| ApiError::NotFound(format!("tag '{id}' not found")))?;
+    let latest_map = state
+        .ts_store
+        .query_latest_samples(std::slice::from_ref(&tag.id))
+        .await?;
+    let latest_sample = latest_map.get(&tag.id).cloned();
+    Ok(Json(TagWithLatest { tag, latest_sample }))
+}
+
+async fn update_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut tag): Json<Tag>,
+) -> Result<Json<Tag>, ApiError> {
+    if state.metadata_store.get_tag(&id).await?.is_none() {
+        return Err(ApiError::NotFound(format!("tag '{id}' not found")));
+    }
+    tag.id = id;
+    validate_tag(&tag)?;
+    let saved = state.metadata_store.upsert_tag(&tag).await?;
+    Ok(Json(saved))
+}
+
+async fn delete_tag(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = state.metadata_store.delete_tag(&id).await?;
+    if !deleted {
+        return Err(ApiError::NotFound(format!("tag '{id}' not found")));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub fn build_router(state: AppState, web_dist_dir: Option<PathBuf>) -> Router {
@@ -144,7 +364,17 @@ pub fn build_router(state: AppState, web_dist_dir: Option<PathBuf>) -> Router {
         .route("/api/v1/health", get(health))
         .route("/api/v1/ingest", post(ingest_samples))
         .route("/api/v1/query/series", get(query_series))
+        .route("/api/v1/assets", get(list_assets).post(create_asset))
+        .route("/api/v1/assets/tree", get(get_asset_tree))
+        .route(
+            "/api/v1/assets/{id}",
+            get(get_asset).put(update_asset).delete(delete_asset),
+        )
         .route("/api/v1/tags", get(list_tags).post(upsert_tag))
+        .route(
+            "/api/v1/tags/{id}",
+            get(get_tag).put(update_tag).delete(delete_tag),
+        )
         .with_state(state);
 
     let router = match web_dist_dir {

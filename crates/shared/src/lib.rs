@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 /// Canonical identifier for a Tag.
 pub type TagId = String;
 
+/// Canonical identifier for an Asset.
+pub type AssetId = String;
+
 /// Operational trustworthiness status attached to every Sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityCode {
@@ -62,11 +65,23 @@ pub struct Sample {
     pub raw_status_code: Option<u32>,
 }
 
+/// A physical or logical industrial entity (site, area, line, machine) that owns Tags or child Assets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Asset {
+    pub id: AssetId,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<AssetId>,
+    pub asset_path: String,
+}
+
 /// A named measurement or state channel mapped to a single source point on an industrial machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Tag {
     pub id: TagId,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<AssetId>,
     pub asset_path: String,
     pub engineering_unit: String,
     pub data_type: DataType,
@@ -77,6 +92,31 @@ pub struct Tag {
     pub heartbeat_interval_ms: u64,
     #[serde(default)]
     pub source_address: String,
+}
+
+/// A Tag enriched with its latest recorded Sample (if any).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TagWithLatest {
+    #[serde(flatten)]
+    pub tag: Tag,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_sample: Option<Sample>,
+}
+
+/// Hierarchical Asset node returned by the Asset tree endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetTreeNode {
+    pub asset: Asset,
+    pub children: Vec<AssetTreeNode>,
+    pub tags: Vec<TagWithLatest>,
+}
+
+/// Response payload for `GET /api/v1/assets/tree`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AssetTreeResponse {
+    pub assets: Vec<AssetTreeNode>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unassigned_tags: Vec<TagWithLatest>,
 }
 
 /// Request payload for `POST /api/v1/ingest`.

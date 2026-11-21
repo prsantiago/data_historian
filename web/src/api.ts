@@ -1,5 +1,9 @@
 export type QualityCode = "Good" | "Uncertain" | "Bad";
 
+export type DataType = "float" | "integer" | "boolean" | "string";
+
+export type InterpolationMode = "linear" | "step";
+
 export type SampleValue =
   | { type: "float"; value: number }
   | { type: "integer"; value: number }
@@ -14,16 +18,39 @@ export interface Sample {
   raw_status_code?: number;
 }
 
+export interface Asset {
+  id: string;
+  name: string;
+  parent_id?: string | null;
+  asset_path: string;
+}
+
 export interface Tag {
   id: string;
   name: string;
+  asset_id?: string | null;
   asset_path: string;
   engineering_unit: string;
-  data_type: "float" | "integer" | "boolean" | "string";
-  interpolation_mode: "linear" | "step";
+  data_type: DataType;
+  interpolation_mode: InterpolationMode;
   deadband: number;
   heartbeat_interval_ms: number;
   source_address: string;
+}
+
+export interface TagWithLatest extends Tag {
+  latest_sample?: Sample | null;
+}
+
+export interface AssetTreeNode {
+  asset: Asset;
+  children: AssetTreeNode[];
+  tags: TagWithLatest[];
+}
+
+export interface AssetTreeResponse {
+  assets: AssetTreeNode[];
+  unassigned_tags?: TagWithLatest[];
 }
 
 export interface TagSeries {
@@ -47,28 +74,126 @@ export function sampleValueToNumber(val: SampleValue): number | null {
   }
 }
 
-export async function fetchTags(): Promise<Tag[]> {
-  const res = await fetch("/api/v1/tags");
+export function formatSampleValue(sample: Sample): string {
+  switch (sample.value.type) {
+    case "float":
+      return sample.value.value.toFixed(2);
+    case "integer":
+      return String(sample.value.value);
+    case "boolean":
+      return sample.value.value ? "TRUE" : "FALSE";
+    case "string":
+      return sample.value.value;
+  }
+}
+
+async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { error?: string };
+    if (body?.error) {
+      return body.error;
+    }
+  } catch {
+    // Ignore JSON parse failures on non-JSON error responses.
+  }
+  return `${fallback} (${res.status})`;
+}
+
+export async function fetchAssetTree(): Promise<AssetTreeResponse> {
+  const res = await fetch("/api/v1/assets/tree");
   if (!res.ok) {
-    throw new Error(`Failed to fetch Tags (${res.status})`);
+    throw new Error(await readErrorMessage(res, "Failed to fetch Asset tree"));
   }
   return res.json();
 }
 
-export async function fetchSeries(
-  tagId: string,
+export async function fetchAssets(): Promise<Asset[]> {
+  const res = await fetch("/api/v1/assets");
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to fetch Assets"));
+  }
+  return res.json();
+}
+
+export async function createAsset(asset: Asset): Promise<Asset> {
+  const res = await fetch("/api/v1/assets", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(asset),
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to create Asset"));
+  }
+  return res.json();
+}
+
+export async function deleteAsset(assetId: string): Promise<void> {
+  const res = await fetch(`/api/v1/assets/${encodeURIComponent(assetId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to delete Asset"));
+  }
+}
+
+export async function fetchTags(): Promise<Tag[]> {
+  const res = await fetch("/api/v1/tags");
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to fetch Tags"));
+  }
+  return res.json();
+}
+
+export async function upsertTag(tag: Tag): Promise<Tag> {
+  const res = await fetch("/api/v1/tags", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(tag),
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to save Tag"));
+  }
+  return res.json();
+}
+
+export async function updateTag(tagId: string, tag: Tag): Promise<Tag> {
+  const res = await fetch(`/api/v1/tags/${encodeURIComponent(tagId)}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(tag),
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to update Tag"));
+  }
+  return res.json();
+}
+
+export async function deleteTag(tagId: string): Promise<void> {
+  const res = await fetch(`/api/v1/tags/${encodeURIComponent(tagId)}`, {
+    method: "DELETE",
+  });
+  if (!res.ok) {
+    throw new Error(await readErrorMessage(res, "Failed to delete Tag"));
+  }
+}
+
+export async function fetchMultipleSeries(
+  tagIds: string[],
   start: Date,
   end: Date
-): Promise<TagSeries> {
+): Promise<TagSeries[]> {
+  if (tagIds.length === 0) {
+    return [];
+  }
   const params = new URLSearchParams({
-    tag_ids: tagId,
+    tag_ids: tagIds.join(","),
     start: start.toISOString(),
     end: end.toISOString(),
   });
   const res = await fetch(`/api/v1/query/series?${params.toString()}`);
   if (!res.ok) {
-    throw new Error(`Failed to query series (${res.status})`);
+    throw new Error(await readErrorMessage(res, "Failed to query series"));
   }
   const payload: SeriesQueryResponse = await res.json();
-  return payload.series[0] ?? { tag_id: tagId, samples: [] };
+  return payload.series;
 }
