@@ -18,8 +18,37 @@ pub enum QualityCode {
     Bad,
 }
 
+impl QualityCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            QualityCode::Good => "Good",
+            QualityCode::Uncertain => "Uncertain",
+            QualityCode::Bad => "Bad",
+        }
+    }
+}
+
+impl std::fmt::Display for QualityCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for QualityCode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "Good" => Ok(QualityCode::Good),
+            "Uncertain" => Ok(QualityCode::Uncertain),
+            "Bad" => Ok(QualityCode::Bad),
+            other => Err(format!("unknown quality_code: {other}")),
+        }
+    }
+}
+
 /// Supported industrial data types for a Tag.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DataType {
     Float,

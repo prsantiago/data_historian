@@ -46,7 +46,7 @@ async fn live_factory_sim_to_edge_collector_to_historian_server_streams_mixed_ty
             seed: Some(42),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -154,7 +154,7 @@ async fn live_fault_injection_bypasses_deadband_and_preserves_quality_codes() {
             failure_rate: Some(0.0),
             spike_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -280,7 +280,7 @@ async fn opcua_driver_automatically_reconnects_after_source_drop_and_resumes_str
             seed: Some(99),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -455,7 +455,7 @@ async fn opcua_driver_survives_starting_before_opcua_server_is_online() {
             seed: Some(11),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();

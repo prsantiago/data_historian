@@ -8,7 +8,6 @@ import {
   fetchAssetTree,
   fetchCollectors,
   fetchMultipleSeries,
-  formatSampleValue,
   TagSeries,
   TagWithLatest,
 } from "./api";
@@ -26,9 +25,10 @@ import {
   upsertCollectorHealth,
   type ConnectionState,
 } from "./liveStream";
+import { formatQualitySampleLabel, qualityTextClass } from "./quality";
 import { AssetExplorer } from "./components/AssetExplorer";
 import { SeriesSummaryStrip } from "./components/SeriesSummaryStrip";
-import { SystemConfigView } from "./components/SystemConfigView";
+import { SystemHealthConfigView } from "./components/SystemHealthConfigView";
 import { PlottedSeries, TrendChart } from "./components/TrendChart";
 
 type ActiveView = "trends" | "config";
@@ -505,7 +505,7 @@ export function App() {
                   : "text-slate-300 hover:bg-slate-800"
               }`}
             >
-              System Health &amp; Config
+              {"System Health & Config"}
             </button>
           </nav>
         </div>
@@ -755,21 +755,15 @@ export function App() {
                         </span>
                         {latest && (
                           <span
-                            className={`font-mono ${
-                              latest.quality_code === "Bad"
-                                ? "font-semibold text-rose-400"
-                                : latest.quality_code === "Uncertain"
-                                  ? "text-amber-300"
-                                  : "text-slate-300"
-                            }`}
+                            className={`font-mono ${qualityTextClass(
+                              latest.quality_code,
+                              "text-slate-300"
+                            )}`}
                           >
-                            {latest.quality_code === "Bad"
-                              ? "BAD"
-                              : `${formatSampleValue(latest)}${
-                                  meta?.engineering_unit
-                                    ? ` ${meta.engineering_unit}`
-                                    : ""
-                                }`}
+                            {formatQualitySampleLabel(
+                              latest,
+                              meta?.engineering_unit
+                            )}
                           </span>
                         )}
                         <button
@@ -798,7 +792,7 @@ export function App() {
             </div>
           </div>
         ) : (
-          <SystemConfigView
+          <SystemHealthConfigView
             collectors={collectors}
             collectorsLoading={collectorsLoading}
             connectionState={connectionState}

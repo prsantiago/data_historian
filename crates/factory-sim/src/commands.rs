@@ -42,7 +42,7 @@ pub enum SimCommand {
     List,
     SetFailureRate(f64),
     SetSpikeRate(f64),
-    SetChaosRate(f64),
+    SetFaultRate(f64),
     SetDropRate(f64),
     SetRateMs(u64),
     InjectFault {
@@ -94,7 +94,7 @@ impl SimCommand {
             "set" => {
                 if parts.len() != 3 {
                     return Err(CommandError::InvalidArgs(
-                        "usage: set <failure-rate|spike-rate|chaos-rate|drop-rate|rate-ms> <value>"
+                        "usage: set <failure-rate|spike-rate|fault-rate|drop-rate|rate-ms> <value>"
                             .into(),
                     ));
                 }
@@ -106,8 +106,8 @@ impl SimCommand {
                     "spike-rate" | "spike_rate" => {
                         Ok(Some(Self::SetSpikeRate(parse_rate(parts[2])?)))
                     }
-                    "chaos-rate" | "chaos_rate" => {
-                        Ok(Some(Self::SetChaosRate(parse_rate(parts[2])?)))
+                    "fault-rate" | "fault_rate" => {
+                        Ok(Some(Self::SetFaultRate(parse_rate(parts[2])?)))
                     }
                     "drop-rate" | "drop_rate" => Ok(Some(Self::SetDropRate(parse_rate(parts[2])?))),
                     "rate-ms" | "rate_ms" => {
@@ -193,13 +193,13 @@ Factory Simulator interactive commands:
   list                                         List simulated Tags and active Faults
   set failure-rate <0.0..=1.0>                 Adjust Bad/Uncertain sensor failure rate
   set spike-rate <0.0..=1.0>                   Adjust analog spike injection rate
-  set chaos-rate <0.0..=1.0>                   Adjust combined chaos Fault rate
+  set fault-rate <0.0..=1.0>                   Adjust combined Fault rate
   set drop-rate <0.0..=1.0>                    Adjust communication drop rate
   set rate-ms <ms>                             Adjust sampling cadence in milliseconds
   fault bad <tag_id|all>                       Inject Bad Quality Code Fault
   fault uncertain <tag_id|all>                 Inject Uncertain Quality Code Fault
   fault spike <tag_id|all> [magnitude]         Inject analog value spike Fault
-  fault freeze <tag_id|all>                    Freeze Tag value at current reading
+  fault freeze <tag_id|all>                    Freeze Tag value at current Sample
   clear <tag_id|all>                           Clear targeted Fault(s)
   disconnect [duration_ms]                     Stop OPC UA server (auto-restart if duration given)
   reconnect                                    Restart OPC UA server if disconnected

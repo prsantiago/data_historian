@@ -15,7 +15,7 @@ db-up:
 db-down:
     docker compose down
 
-# Hybrid local dev: TimescaleDB in Docker + native Rust Historian Server + native Vite frontend
+# Hybrid local dev: TimescaleDB in Docker + native Rust Historian Server + Factory Simulator + Edge Collector + Vite frontend
 dev:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -23,12 +23,25 @@ dev:
     if [ ! -d web/node_modules ]; then
         npm --prefix web install
     fi
+    cargo build -p historian-server -p factory-sim -p edge-collector
     trap 'kill 0' INT TERM EXIT
-    RUST_LOG="${RUST_LOG:-info,historian_server=debug}" cargo run -p historian-server &
+    HISTORIAN_URL="http://${HISTORIAN_BIND_ADDR}"
+    RUST_LOG="${RUST_LOG:-info,historian_server=debug}" ./target/debug/historian-server &
     SERVER_PID=$!
+    for _ in $(seq 1 40); do
+        if curl -sf "${HISTORIAN_URL}/api/v1/health" >/dev/null; then
+            break
+        fi
+        sleep 0.25
+    done
+    ./target/debug/factory-sim seed --duration 1h --historian-url "${HISTORIAN_URL}"
+    RUST_LOG="${RUST_LOG:-info,factory_sim=info,opcua=warn}" ./target/debug/factory-sim run < /dev/null &
+    SIM_PID=$!
+    RUST_LOG="${RUST_LOG:-info,edge_collector=debug}" ./target/debug/edge-collector --historian-url "${HISTORIAN_URL}" &
+    COLLECTOR_PID=$!
     npm --prefix web run dev &
     WEB_PID=$!
-    wait -n "$SERVER_PID" "$WEB_PID"
+    wait -n "$SERVER_PID" "$SIM_PID" "$COLLECTOR_PID" "$WEB_PID"
 
 # Run fast workspace tests (in-memory storage contract + HTTP seam tests, no Docker required)
 test:

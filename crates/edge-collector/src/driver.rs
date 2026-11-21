@@ -5,7 +5,7 @@
 //! stay completely protocol-agnostic.
 
 use async_trait::async_trait;
-use shared::{Sample, TagId};
+use shared::{DataType, Sample, TagId};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 pub struct TagSubscription {
     pub tag_id: TagId,
     pub source_address: String,
+    pub data_type: DataType,
 }
 
 #[derive(Debug, Error)]

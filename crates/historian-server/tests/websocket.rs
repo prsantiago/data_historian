@@ -54,8 +54,8 @@ where
 #[tokio::test]
 async fn websocket_streams_only_subscribed_tags_and_respects_unsubscribe() {
     let (addr, server_handle) = spawn_test_server(Duration::seconds(15)).await;
-    let ws_url = format!("ws://{addr}/api/v1/ws");
-    let (mut ws, _) = connect_async(&ws_url).await.expect("connect to /api/v1/ws");
+    let ws_url = format!("ws://{addr}/api/v1/ws/live");
+    let (mut ws, _) = connect_async(&ws_url).await.expect("connect to /api/v1/ws/live");
 
     send_ws_json(
         &mut ws,

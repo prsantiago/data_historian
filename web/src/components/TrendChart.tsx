@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import uPlot from "uplot";
 import type { QualityCode } from "../api";
+import { qualityBadgeClass } from "../quality";
 import {
   buildMultiYAxisConfig,
   computeBrushZoomRange,
@@ -204,19 +205,6 @@ function createZoomPanPlugin(
       ],
     },
   };
-}
-
-function qualityBadgeClass(quality: QualityCode | undefined): string {
-  switch (quality) {
-    case "Good":
-      return "bg-emerald-500/20 text-emerald-300";
-    case "Uncertain":
-      return "bg-amber-500/20 text-amber-300";
-    case "Bad":
-      return "bg-rose-500/20 text-rose-300";
-    default:
-      return "bg-slate-800 text-slate-400";
-  }
 }
 
 export function TrendChart({

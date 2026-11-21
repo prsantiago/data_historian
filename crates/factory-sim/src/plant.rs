@@ -153,7 +153,7 @@ impl PlantEngine {
         let jitter_scale = self.scenario.jitter_scale;
         let failure_rate = self.scenario.failure_rate;
         let spike_rate = self.scenario.spike_rate;
-        let chaos_rate = self.scenario.chaos_rate;
+        let fault_rate = self.scenario.fault_rate;
         let drop_rate = self.scenario.drop_rate;
 
         let mut samples = Vec::with_capacity(self.tags.len());
@@ -179,8 +179,8 @@ impl PlantEngine {
             let mut quality = QualityCode::Good;
             let mut raw_status = StatusCode::Good.bits();
 
-            let eff_failure = (failure_rate + chaos_rate * 0.5).clamp(0.0, 1.0);
-            let eff_spike = (spike_rate + chaos_rate * 0.5).clamp(0.0, 1.0);
+            let eff_failure = (failure_rate + fault_rate * 0.5).clamp(0.0, 1.0);
+            let eff_spike = (spike_rate + fault_rate * 0.5).clamp(0.0, 1.0);
 
             // Stochastic communication drop -> BadCommunicationError
             if drop_rate > 0.0 && self.rng.gen_bool(drop_rate) {
@@ -245,9 +245,9 @@ impl PlantEngine {
                 self.scenario.spike_rate = *v;
                 Ok(format!("spike_rate set to {v}"))
             }
-            SimCommand::SetChaosRate(v) => {
-                self.scenario.chaos_rate = *v;
-                Ok(format!("chaos_rate set to {v}"))
+            SimCommand::SetFaultRate(v) => {
+                self.scenario.fault_rate = *v;
+                Ok(format!("fault_rate set to {v}"))
             }
             SimCommand::SetDropRate(v) => {
                 self.scenario.drop_rate = *v;
@@ -277,14 +277,14 @@ impl PlantEngine {
             SimCommand::Status => {
                 let faults = self.active_faults();
                 Ok(format!(
-                    "scenario={} tags={} rate_ms={} seed={} failure_rate={} spike_rate={} chaos_rate={} drop_rate={} tick={} active_faults={}",
+                    "scenario={} tags={} rate_ms={} seed={} failure_rate={} spike_rate={} fault_rate={} drop_rate={} tick={} active_faults={}",
                     self.scenario.name,
                     self.tags.len(),
                     self.scenario.rate_ms,
                     self.scenario.seed,
                     self.scenario.failure_rate,
                     self.scenario.spike_rate,
-                    self.scenario.chaos_rate,
+                    self.scenario.fault_rate,
                     self.scenario.drop_rate,
                     self.tick,
                     faults.len(),

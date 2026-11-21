@@ -499,6 +499,15 @@ async fn run_collector_health_contract<S: MetadataStore>(store: &S, collector_id
     let saved = store.upsert_collector_health(&initial).await.unwrap();
     assert_eq!(saved, initial);
 
+    assert_eq!(
+        store.get_collector_health(collector_id).await.unwrap(),
+        Some(initial.clone())
+    );
+    assert_eq!(
+        store.get_collector_health("nonexistent-collector").await.unwrap(),
+        None
+    );
+
     let list = store.list_collector_health().await.unwrap();
     let found = list
         .iter()
@@ -516,11 +525,11 @@ async fn run_collector_health_contract<S: MetadataStore>(store: &S, collector_id
     let saved_updated = store.upsert_collector_health(&updated).await.unwrap();
     assert_eq!(saved_updated, updated);
 
-    let list_after = store.list_collector_health().await.unwrap();
-    let found_after = list_after
-        .iter()
-        .find(|c| c.collector_id == collector_id)
-        .expect("updated collector health should be listed");
+    let found_after = store
+        .get_collector_health(collector_id)
+        .await
+        .unwrap()
+        .expect("updated collector health should be fetched by id");
     assert_eq!(found_after.status, CollectorStatus::Online);
     assert_eq!(found_after.backlog_count, 0);
 }

@@ -59,7 +59,7 @@ async fn live_opcua_client_reads_mixed_type_tags_and_live_updates() {
             seed: Some(42),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -144,7 +144,7 @@ async fn live_fault_injection_propagates_bad_uncertain_spike_freeze_and_clear() 
             seed: Some(7),
             failure_rate: Some(0.0),
             spike_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             drop_rate: Some(0.0),
             ..Default::default()
         })
@@ -262,7 +262,7 @@ async fn disconnect_and_reconnect_stops_and_restores_opcua_endpoint() {
             seed: Some(12),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();
@@ -372,7 +372,7 @@ async fn timed_disconnect_automatically_recovers_opcua_endpoint() {
             seed: Some(9),
             failure_rate: Some(0.0),
             drop_rate: Some(0.0),
-            chaos_rate: Some(0.0),
+            fault_rate: Some(0.0),
             ..Default::default()
         })
         .unwrap();

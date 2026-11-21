@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -10,17 +10,65 @@ use super::{
     MetadataStore, StorageError, TimeSeriesStore, M4_POINTS_PER_BUCKET,
 };
 
+type SampleSeriesMap = HashMap<TagId, BTreeMap<DateTime<Utc>, Sample>>;
+
 #[derive(Debug, Default)]
 pub struct InMemoryStore {
-    samples: RwLock<HashMap<TagId, BTreeMap<DateTime<Utc>, Sample>>>,
+    samples: RwLock<SampleSeriesMap>,
     assets: RwLock<BTreeMap<AssetId, Asset>>,
     tags: RwLock<BTreeMap<TagId, Tag>>,
     collectors: RwLock<BTreeMap<CollectorId, CollectorHealth>>,
 }
 
+fn read_lock<T>(lock: &RwLock<T>) -> Result<RwLockReadGuard<'_, T>, StorageError> {
+    lock.read()
+        .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))
+}
+
+fn write_lock<T>(lock: &RwLock<T>) -> Result<RwLockWriteGuard<'_, T>, StorageError> {
+    lock.write()
+        .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))
+}
+
 impl InMemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn read_samples(&self) -> Result<RwLockReadGuard<'_, SampleSeriesMap>, StorageError> {
+        read_lock(&self.samples)
+    }
+
+    fn write_samples(&self) -> Result<RwLockWriteGuard<'_, SampleSeriesMap>, StorageError> {
+        write_lock(&self.samples)
+    }
+
+    fn read_assets(&self) -> Result<RwLockReadGuard<'_, BTreeMap<AssetId, Asset>>, StorageError> {
+        read_lock(&self.assets)
+    }
+
+    fn write_assets(&self) -> Result<RwLockWriteGuard<'_, BTreeMap<AssetId, Asset>>, StorageError> {
+        write_lock(&self.assets)
+    }
+
+    fn read_tags(&self) -> Result<RwLockReadGuard<'_, BTreeMap<TagId, Tag>>, StorageError> {
+        read_lock(&self.tags)
+    }
+
+    fn write_tags(&self) -> Result<RwLockWriteGuard<'_, BTreeMap<TagId, Tag>>, StorageError> {
+        write_lock(&self.tags)
+    }
+
+    fn read_collectors(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, BTreeMap<CollectorId, CollectorHealth>>, StorageError> {
+        read_lock(&self.collectors)
+    }
+
+    fn write_collectors(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, BTreeMap<CollectorId, CollectorHealth>>, StorageError> {
+        write_lock(&self.collectors)
     }
 }
 
@@ -42,10 +90,7 @@ fn creates_asset_cycle(
 #[async_trait]
 impl TimeSeriesStore for InMemoryStore {
     async fn ingest_samples(&self, samples: &[Sample]) -> Result<usize, StorageError> {
-        let mut guard = self
-            .samples
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut guard = self.write_samples()?;
 
         for sample in samples {
             guard
@@ -67,10 +112,7 @@ impl TimeSeriesStore for InMemoryStore {
             return Ok(Vec::new());
         }
 
-        let guard = self
-            .samples
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let guard = self.read_samples()?;
 
         let Some(series) = guard.get(tag_id) else {
             return Ok(Vec::new());
@@ -198,10 +240,7 @@ impl TimeSeriesStore for InMemoryStore {
             return Ok(HashMap::new());
         }
 
-        let guard = self
-            .samples
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let guard = self.read_samples()?;
 
         let mut latest = HashMap::new();
         for tag_id in tag_ids {
@@ -218,10 +257,7 @@ impl TimeSeriesStore for InMemoryStore {
 #[async_trait]
 impl MetadataStore for InMemoryStore {
     async fn create_asset(&self, asset: &Asset) -> Result<Asset, StorageError> {
-        let mut assets = self
-            .assets
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut assets = self.write_assets()?;
 
         if assets.contains_key(&asset.id) {
             return Err(StorageError::Conflict(format!(
@@ -256,28 +292,19 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn get_asset(&self, asset_id: &str) -> Result<Option<Asset>, StorageError> {
-        let assets = self
-            .assets
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let assets = self.read_assets()?;
         Ok(assets.get(asset_id).cloned())
     }
 
     async fn list_assets(&self) -> Result<Vec<Asset>, StorageError> {
-        let assets = self
-            .assets
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let assets = self.read_assets()?;
         let mut list: Vec<Asset> = assets.values().cloned().collect();
         list.sort_by(|a, b| a.asset_path.cmp(&b.asset_path).then_with(|| a.id.cmp(&b.id)));
         Ok(list)
     }
 
     async fn update_asset(&self, asset: &Asset) -> Result<Asset, StorageError> {
-        let mut assets = self
-            .assets
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut assets = self.write_assets()?;
 
         if !assets.contains_key(&asset.id) {
             return Err(StorageError::NotFound(format!(
@@ -315,14 +342,8 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn delete_asset(&self, asset_id: &str) -> Result<bool, StorageError> {
-        let mut assets = self
-            .assets
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
-        let mut tags = self
-            .tags
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut assets = self.write_assets()?;
+        let mut tags = self.write_tags()?;
 
         if !assets.contains_key(asset_id) {
             return Ok(false);
@@ -348,14 +369,8 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn upsert_tag(&self, tag: &Tag) -> Result<Tag, StorageError> {
-        let assets = self
-            .assets
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
-        let mut tags = self
-            .tags
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let assets = self.read_assets()?;
+        let mut tags = self.write_tags()?;
 
         if let Some(asset_id) = tag.asset_id.as_deref() {
             if !assets.contains_key(asset_id) {
@@ -381,28 +396,19 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn get_tag(&self, tag_id: &str) -> Result<Option<Tag>, StorageError> {
-        let guard = self
-            .tags
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let guard = self.read_tags()?;
         Ok(guard.get(tag_id).cloned())
     }
 
     async fn list_tags(&self) -> Result<Vec<Tag>, StorageError> {
-        let guard = self
-            .tags
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let guard = self.read_tags()?;
         let mut list: Vec<Tag> = guard.values().cloned().collect();
         list.sort_by(|a, b| a.asset_path.cmp(&b.asset_path).then_with(|| a.id.cmp(&b.id)));
         Ok(list)
     }
 
     async fn delete_tag(&self, tag_id: &str) -> Result<bool, StorageError> {
-        let mut guard = self
-            .tags
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut guard = self.write_tags()?;
         Ok(guard.remove(tag_id).is_some())
     }
 
@@ -410,19 +416,21 @@ impl MetadataStore for InMemoryStore {
         &self,
         health: &CollectorHealth,
     ) -> Result<CollectorHealth, StorageError> {
-        let mut guard = self
-            .collectors
-            .write()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let mut guard = self.write_collectors()?;
         guard.insert(health.collector_id.clone(), health.clone());
         Ok(health.clone())
     }
 
+    async fn get_collector_health(
+        &self,
+        collector_id: &str,
+    ) -> Result<Option<CollectorHealth>, StorageError> {
+        let guard = self.read_collectors()?;
+        Ok(guard.get(collector_id).cloned())
+    }
+
     async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError> {
-        let guard = self
-            .collectors
-            .read()
-            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        let guard = self.read_collectors()?;
         Ok(guard.values().cloned().collect())
     }
 }

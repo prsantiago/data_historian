@@ -30,7 +30,7 @@ tags = 24
 rate_ms = 500
 seed = 99
 jitter_scale = 1.5
-chaos_rate = 0.02
+fault_rate = 0.02
 failure_rate = 0.05
 spike_rate = 0.03
 drop_rate = 0.01
@@ -44,13 +44,14 @@ drop_rate = 0.01
     assert_eq!(loaded.rate_ms, 500);
     assert_eq!(loaded.seed, 99);
     assert!((loaded.jitter_scale - 1.5).abs() < f64::EPSILON);
+    assert!((loaded.fault_rate - 0.02).abs() < f64::EPSILON);
 
     let merged = loaded
         .with_overrides(&ScenarioOverrides {
             tags: Some(250),
             rate_ms: Some(25),
             seed: Some(7),
-            chaos_rate: Some(0.1),
+            fault_rate: Some(0.1),
             failure_rate: Some(0.2),
             spike_rate: Some(0.15),
             drop_rate: Some(0.05),
@@ -60,7 +61,7 @@ drop_rate = 0.01
     assert_eq!(merged.tags, 250);
     assert_eq!(merged.rate_ms, 25);
     assert_eq!(merged.seed, 7);
-    assert!((merged.chaos_rate - 0.1).abs() < f64::EPSILON);
+    assert!((merged.fault_rate - 0.1).abs() < f64::EPSILON);
     assert!((merged.failure_rate - 0.2).abs() < f64::EPSILON);
     assert!((merged.spike_rate - 0.15).abs() < f64::EPSILON);
     assert!((merged.drop_rate - 0.05).abs() < f64::EPSILON);

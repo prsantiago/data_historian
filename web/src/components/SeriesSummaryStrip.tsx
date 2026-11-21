@@ -1,21 +1,13 @@
-import { formatSampleValue, type QualityCode } from "../api";
 import type { PlottedSeries } from "../chartData";
+import {
+  formatQualitySampleLabel,
+  qualityBadgeClass,
+  qualityDotClass,
+  qualityTextClass,
+} from "../quality";
 
 interface SeriesSummaryStripProps {
   seriesList: PlottedSeries[];
-}
-
-function qualityDotClass(quality?: QualityCode): string {
-  switch (quality) {
-    case "Good":
-      return "bg-emerald-400";
-    case "Uncertain":
-      return "bg-amber-400";
-    case "Bad":
-      return "bg-rose-500";
-    default:
-      return "bg-slate-600";
-  }
 }
 
 function formatNumericStat(value?: number | null, unit?: string): string {
@@ -90,26 +82,23 @@ export function SeriesSummaryStrip({ seriesList }: SeriesSummaryStripProps) {
                           )}`}
                           title={`Quality: ${last.quality_code}`}
                         />
-                        {last.quality_code === "Bad" ? (
-                          <span className="font-semibold text-rose-400">
-                            BAD
-                          </span>
-                        ) : (
-                          <span
-                            className={
-                              last.quality_code === "Uncertain"
-                                ? "text-amber-300"
-                                : "text-slate-200"
-                            }
-                          >
-                            {formatSampleValue(last)}
-                            {series.engineeringUnit
-                              ? ` ${series.engineeringUnit}`
-                              : ""}
-                          </span>
-                        )}
+                        <span
+                          className={qualityTextClass(
+                            last.quality_code,
+                            "text-slate-200"
+                          )}
+                        >
+                          {formatQualitySampleLabel(
+                            last,
+                            series.engineeringUnit
+                          )}
+                        </span>
                         {last.quality_code === "Uncertain" && (
-                          <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-sans font-medium text-amber-300">
+                          <span
+                            className={`rounded px-1.5 py-0.5 text-[10px] font-sans font-medium ${qualityBadgeClass(
+                              last.quality_code
+                            )}`}
+                          >
                             Uncertain
                           </span>
                         )}

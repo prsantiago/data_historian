@@ -192,14 +192,36 @@ impl EdgeCollector {
 
         let mut deadband = DeadbandFilter::new();
         let initial_tags = match self.http_client.fetch_tags().await {
-            Ok(tags) => self.filter_assigned_tags(tags),
+            Ok(tags) => {
+                let assigned = self.filter_assigned_tags(tags);
+                if let Err(err) = buffer.save_cached_tags(&assigned) {
+                    warn!(
+                        collector_id = %self.config.collector_id,
+                        error = %err,
+                        "failed to persist Tag config to local SQLite cache"
+                    );
+                }
+                assigned
+            }
             Err(err) => {
+                let cached = match buffer.load_cached_tags() {
+                    Ok(tags) => self.filter_assigned_tags(tags),
+                    Err(cache_err) => {
+                        warn!(
+                            collector_id = %self.config.collector_id,
+                            error = %cache_err,
+                            "failed to load cached Tag config from SQLite"
+                        );
+                        Vec::new()
+                    }
+                };
                 warn!(
                     collector_id = %self.config.collector_id,
+                    cached_tags = cached.len(),
                     error = %err,
-                    "initial Tag config fetch failed; will retry on config poll interval"
+                    "initial Tag config fetch failed; starting from SQLite cached Tag config and retrying on poll interval"
                 );
-                Vec::new()
+                cached
             }
         };
 
@@ -288,6 +310,10 @@ impl EdgeCollector {
         config_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         config_ticker.tick().await;
 
+        let mut heartbeat_eval_ticker = tokio::time::interval(Duration::from_millis(25));
+        heartbeat_eval_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        heartbeat_eval_ticker.tick().await;
+
         let mut persist_batch: Vec<Sample> = Vec::with_capacity(batch_max);
 
         loop {
@@ -314,22 +340,13 @@ impl EdgeCollector {
                                     Err(_) => break,
                                 }
                             }
-                            if !persist_batch.is_empty() {
-                                match buffer.enqueue(&persist_batch) {
-                                    Ok(outcome) => {
-                                        telemetry.record_evictions(outcome.evicted);
-                                        upload_notify.notify_one();
-                                    }
-                                    Err(err) => {
-                                        warn!(
-                                            collector_id = %self.config.collector_id,
-                                            error = %err,
-                                            "failed to persist Samples to Store-and-Forward Buffer"
-                                        );
-                                    }
-                                }
-                                persist_batch.clear();
-                            }
+                            flush_persist_batch(
+                                &self.config.collector_id,
+                                &buffer,
+                                &telemetry,
+                                &upload_notify,
+                                &mut persist_batch,
+                            );
                         }
                         None => {
                             debug!(collector_id = %self.config.collector_id, "driver sample channel closed");
@@ -337,10 +354,32 @@ impl EdgeCollector {
                         }
                     }
                 }
+                _ = heartbeat_eval_ticker.tick() => {
+                    let due = deadband.due_heartbeats(Utc::now());
+                    if !due.is_empty() {
+                        persist_batch.extend(due);
+                    }
+                    if !persist_batch.is_empty() {
+                        flush_persist_batch(
+                            &self.config.collector_id,
+                            &buffer,
+                            &telemetry,
+                            &upload_notify,
+                            &mut persist_batch,
+                        );
+                    }
+                }
                 _ = config_ticker.tick() => {
                     match self.http_client.fetch_tags().await {
                         Ok(tags) => {
                             let assigned = self.filter_assigned_tags(tags);
+                            if let Err(err) = buffer.save_cached_tags(&assigned) {
+                                warn!(
+                                    collector_id = %self.config.collector_id,
+                                    error = %err,
+                                    "failed to update cached Tag config in SQLite"
+                                );
+                            }
                             deadband.update_from_tags(&assigned);
                             let next_subs = tags_to_subscriptions(&assigned);
                             if next_subs != current_subs {
@@ -373,10 +412,13 @@ impl EdgeCollector {
             }
         }
         if !persist_batch.is_empty() {
-            if let Ok(outcome) = buffer.enqueue(&persist_batch) {
-                telemetry.record_evictions(outcome.evicted);
-            }
-            persist_batch.clear();
+            flush_persist_batch(
+                &self.config.collector_id,
+                &buffer,
+                &telemetry,
+                &upload_notify,
+                &mut persist_batch,
+            );
         }
 
         let _ = upload_task.await;
@@ -580,12 +622,40 @@ async fn run_heartbeat_worker(
     }
 }
 
+fn flush_persist_batch(
+    collector_id: &str,
+    buffer: &StoreAndForwardBuffer,
+    telemetry: &CollectorTelemetry,
+    upload_notify: &Notify,
+    persist_batch: &mut Vec<Sample>,
+) {
+    if persist_batch.is_empty() {
+        return;
+    }
+    match buffer.enqueue(persist_batch) {
+        Ok(outcome) => {
+            telemetry.record_evictions(outcome.evicted);
+            persist_batch.clear();
+            upload_notify.notify_one();
+        }
+        Err(err) => {
+            warn!(
+                collector_id = %collector_id,
+                retained_samples = persist_batch.len(),
+                error = %err,
+                "failed to persist Samples to Store-and-Forward Buffer; retaining batch in memory for retry"
+            );
+        }
+    }
+}
+
 fn tags_to_subscriptions(tags: &[Tag]) -> Vec<TagSubscription> {
     let mut subs: Vec<TagSubscription> = tags
         .iter()
         .map(|t| TagSubscription {
             tag_id: t.id.clone(),
             source_address: t.source_address.clone(),
+            data_type: t.data_type,
         })
         .collect();
     subs.sort();

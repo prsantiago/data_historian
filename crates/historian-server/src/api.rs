@@ -58,6 +58,7 @@ struct ErrorResponse {
 enum ApiError {
     BadRequest(String),
     NotFound(String),
+    Internal(String),
     Storage(StorageError),
 }
 
@@ -70,6 +71,11 @@ impl IntoResponse for ApiError {
             ApiError::NotFound(msg) => {
                 (StatusCode::NOT_FOUND, Json(ErrorResponse { error: msg })).into_response()
             }
+            ApiError::Internal(msg) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse { error: msg }),
+            )
+                .into_response(),
             ApiError::Storage(err) => {
                 let status = match &err {
                     StorageError::Conflict(_) => StatusCode::CONFLICT,
@@ -166,40 +172,28 @@ async fn query_series(
     Ok(Json(SeriesQueryResponse { series }))
 }
 
-fn validate_asset(asset: &Asset) -> Result<(), ApiError> {
-    if asset.id.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "asset.id must not be empty".to_string(),
-        ));
-    }
-    if asset.name.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "asset.name must not be empty".to_string(),
-        ));
-    }
-    if asset.asset_path.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "asset.asset_path must not be empty".to_string(),
-        ));
+fn validate_required_fields(
+    entity: &str,
+    id: &str,
+    name: &str,
+    asset_path: &str,
+) -> Result<(), ApiError> {
+    for (field, value) in [("id", id), ("name", name), ("asset_path", asset_path)] {
+        if value.trim().is_empty() {
+            return Err(ApiError::BadRequest(format!(
+                "{entity}.{field} must not be empty"
+            )));
+        }
     }
     Ok(())
 }
 
+fn validate_asset(asset: &Asset) -> Result<(), ApiError> {
+    validate_required_fields("asset", &asset.id, &asset.name, &asset.asset_path)
+}
+
 fn validate_tag(tag: &Tag) -> Result<(), ApiError> {
-    if tag.id.trim().is_empty() {
-        return Err(ApiError::BadRequest("tag.id must not be empty".to_string()));
-    }
-    if tag.name.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "tag.name must not be empty".to_string(),
-        ));
-    }
-    if tag.asset_path.trim().is_empty() {
-        return Err(ApiError::BadRequest(
-            "tag.asset_path must not be empty".to_string(),
-        ));
-    }
-    Ok(())
+    validate_required_fields("tag", &tag.id, &tag.name, &tag.asset_path)
 }
 
 async fn list_assets(State(state): State<AppState>) -> Result<Json<Vec<Asset>>, ApiError> {
@@ -428,18 +422,15 @@ async fn post_collector_heartbeat(
                 let heartbeat_ts = saved.last_heartbeat_at;
                 tokio::spawn(async move {
                     tokio::time::sleep(wait).await;
-                    if let Ok(collectors) = metadata_store.list_collector_health().await {
-                        if let Some(mut current) = collectors
-                            .into_iter()
-                            .find(|c| c.collector_id == collector_id)
+                    if let Ok(Some(mut current)) =
+                        metadata_store.get_collector_health(&collector_id).await
+                    {
+                        if current.last_heartbeat_at == heartbeat_ts
+                            && current.status != CollectorStatus::Offline
                         {
-                            if current.last_heartbeat_at == heartbeat_ts
-                                && current.status != CollectorStatus::Offline
-                            {
-                                current.status = CollectorStatus::Offline;
-                                current.samples_per_sec = 0.0;
-                                live_hub.publish_collector_health(current);
-                            }
+                            current.status = CollectorStatus::Offline;
+                            current.samples_per_sec = 0.0;
+                            live_hub.publish_collector_health(current);
                         }
                     }
                 });
@@ -491,14 +482,6 @@ fn format_sample_value_csv(value: &SampleValue) -> String {
             }
         }
         SampleValue::String(s) => csv_escape(s),
-    }
-}
-
-fn format_quality_code_csv(quality: QualityCode) -> &'static str {
-    match quality {
-        QualityCode::Good => "Good",
-        QualityCode::Uncertain => "Uncertain",
-        QualityCode::Bad => "Bad",
     }
 }
 
@@ -578,9 +561,13 @@ async fn export_csv(
                     .timestamp
                     .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
                 let path = csv_escape(asset_path);
-                let val = format_sample_value_csv(&sample.value);
+                let val = if sample.quality_code == QualityCode::Bad {
+                    String::new()
+                } else {
+                    format_sample_value_csv(&sample.value)
+                };
                 let unit = csv_escape(engineering_unit);
-                let qual = format_quality_code_csv(sample.quality_code);
+                let qual = sample.quality_code.as_str();
                 buf.push_str(&format!("{ts},{path},{val},{unit},{qual}\n"));
             }
             if tx.send(Ok(buf)).await.is_err() {
@@ -604,7 +591,7 @@ async fn export_csv(
             format!("attachment; filename=\"{filename}\""),
         )
         .body(body)
-        .map_err(|e| ApiError::Storage(StorageError::Backend(e.to_string())))?;
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(response)
 }
@@ -631,6 +618,7 @@ pub fn build_router_with_collector_timeout(
     let api_router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/ws", get(ws_stream))
+        .route("/api/v1/ws/live", get(ws_stream))
         .route("/api/v1/ingest", post(ingest_samples))
         .route("/api/v1/query/series", get(query_series))
         .route("/api/v1/export/csv", get(export_csv))

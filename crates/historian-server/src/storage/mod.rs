@@ -179,5 +179,9 @@ pub trait MetadataStore: Send + Sync {
         &self,
         health: &CollectorHealth,
     ) -> Result<CollectorHealth, StorageError>;
+    async fn get_collector_health(
+        &self,
+        collector_id: &str,
+    ) -> Result<Option<CollectorHealth>, StorageError>;
     async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError>;
 }

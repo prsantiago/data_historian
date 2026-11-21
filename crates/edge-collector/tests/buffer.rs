@@ -1,6 +1,6 @@
 use chrono::{Duration, TimeZone, Utc};
 use edge_collector::buffer::StoreAndForwardBuffer;
-use shared::{QualityCode, Sample, SampleValue};
+use shared::{DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag};
 use tempfile::tempdir;
 
 fn make_sample(tag_id: &str, secs: i64, val: f64, quality: QualityCode) -> Sample {
@@ -92,4 +92,49 @@ fn sqlite_buffer_enforces_disk_quota_by_evicting_oldest_samples() {
         SampleValue::Float(0.0),
         "oldest sample should have been evicted"
     );
+}
+
+#[test]
+fn sqlite_buffer_persists_and_reloads_cached_tag_configs_across_reopen() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("cached-tags.db");
+
+    let tags = vec![
+        Tag {
+            id: "PlantA/Line1/Temp".into(),
+            name: "Line 1 Temp".into(),
+            asset_id: None,
+            asset_path: "PlantA/Line1/Temp".into(),
+            engineering_unit: "°C".into(),
+            data_type: DataType::Float,
+            interpolation_mode: InterpolationMode::Linear,
+            deadband: 0.5,
+            heartbeat_interval_ms: 10_000,
+            source_address: "ns=2;s=PlantA/Line1/Temp".into(),
+        },
+        Tag {
+            id: "PlantA/Line1/PumpRunning".into(),
+            name: "Pump Running".into(),
+            asset_id: None,
+            asset_path: "PlantA/Line1/PumpRunning".into(),
+            engineering_unit: "".into(),
+            data_type: DataType::Boolean,
+            interpolation_mode: InterpolationMode::Step,
+            deadband: 0.0,
+            heartbeat_interval_ms: 30_000,
+            source_address: "ns=2;s=PlantA/Line1/PumpRunning".into(),
+        },
+    ];
+
+    {
+        let buf = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+        assert!(buf.load_cached_tags().unwrap().is_empty());
+        buf.save_cached_tags(&tags).unwrap();
+    }
+
+    let reopened = StoreAndForwardBuffer::open(&db_path, 1024 * 1024).unwrap();
+    let loaded = reopened.load_cached_tags().unwrap();
+    assert_eq!(loaded.len(), 2);
+    assert_eq!(loaded[0], tags[1]);
+    assert_eq!(loaded[1], tags[0]);
 }
