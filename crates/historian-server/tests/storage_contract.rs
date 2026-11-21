@@ -134,6 +134,101 @@ async fn run_mixed_types_and_quality_contract<S: TimeSeriesStore>(store: &S, tag
     assert_eq!(rows, batch);
 }
 
+async fn run_quality_code_fidelity_contract<S: TimeSeriesStore>(
+    store: &S,
+    tag_transitions: &str,
+    tag_latest_bad: &str,
+) {
+    let t0 = Utc.with_ymd_and_hms(2026, 1, 15, 13, 30, 0).unwrap();
+    let t1 = t0 + Duration::seconds(1);
+    let t2 = t0 + Duration::seconds(2);
+    let t3 = t0 + Duration::seconds(3);
+
+    // Same Tag transitioning Good -> Uncertain -> Bad -> Good with optional raw OPC UA status codes.
+    let batch = vec![
+        Sample {
+            tag_id: tag_transitions.to_string(),
+            timestamp: t0,
+            value: SampleValue::Float(65.0),
+            quality_code: QualityCode::Good,
+            raw_status_code: Some(0x0000_0000),
+        },
+        Sample {
+            tag_id: tag_transitions.to_string(),
+            timestamp: t1,
+            value: SampleValue::Float(66.5),
+            quality_code: QualityCode::Uncertain,
+            raw_status_code: Some(0x4000_0000),
+        },
+        Sample {
+            tag_id: tag_transitions.to_string(),
+            timestamp: t2,
+            value: SampleValue::Float(-9999.0),
+            quality_code: QualityCode::Bad,
+            raw_status_code: Some(0x8000_0000),
+        },
+        Sample {
+            tag_id: tag_transitions.to_string(),
+            timestamp: t3,
+            value: SampleValue::Float(67.2),
+            quality_code: QualityCode::Good,
+            raw_status_code: None,
+        },
+        // Separate Tag whose latest Sample is Bad (sensor fault).
+        Sample {
+            tag_id: tag_latest_bad.to_string(),
+            timestamp: t0,
+            value: SampleValue::Float(100.0),
+            quality_code: QualityCode::Good,
+            raw_status_code: Some(0),
+        },
+        Sample {
+            tag_id: tag_latest_bad.to_string(),
+            timestamp: t1,
+            value: SampleValue::Float(0.0),
+            quality_code: QualityCode::Bad,
+            raw_status_code: Some(0x8032_0000),
+        },
+    ];
+
+    store.ingest_samples(&batch).await.unwrap();
+
+    let rows = store.query_raw_samples(tag_transitions, t0, t3).await.unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].quality_code, QualityCode::Good);
+    assert_eq!(rows[0].raw_status_code, Some(0x0000_0000));
+    assert_eq!(rows[1].quality_code, QualityCode::Uncertain);
+    assert_eq!(rows[1].raw_status_code, Some(0x4000_0000));
+    assert_eq!(rows[2].quality_code, QualityCode::Bad);
+    assert_eq!(rows[2].raw_status_code, Some(0x8000_0000));
+    assert_eq!(rows[3].quality_code, QualityCode::Good);
+    assert_eq!(rows[3].raw_status_code, None);
+
+    // query_latest_samples must preserve Bad Quality Code and raw_status_code.
+    let latest = store
+        .query_latest_samples(&[tag_transitions.to_string(), tag_latest_bad.to_string()])
+        .await
+        .unwrap();
+    let latest_bad = latest.get(tag_latest_bad).expect("latest sample for bad tag");
+    assert_eq!(latest_bad.quality_code, QualityCode::Bad);
+    assert_eq!(latest_bad.raw_status_code, Some(0x8032_0000));
+    assert_eq!(latest_bad.timestamp, t1);
+
+    // Idempotent upsert at an existing (tag_id, timestamp) updates quality_code & raw_status_code.
+    let corrected = vec![Sample {
+        tag_id: tag_transitions.to_string(),
+        timestamp: t1,
+        value: SampleValue::Float(66.5),
+        quality_code: QualityCode::Bad,
+        raw_status_code: Some(0x8001_0000),
+    }];
+    store.ingest_samples(&corrected).await.unwrap();
+    let updated_rows = store.query_raw_samples(tag_transitions, t1, t1).await.unwrap();
+    assert_eq!(updated_rows.len(), 1);
+    assert_eq!(updated_rows[0].quality_code, QualityCode::Bad);
+    assert_eq!(updated_rows[0].raw_status_code, Some(0x8001_0000));
+}
+
 async fn run_latest_samples_contract<S: TimeSeriesStore>(
     store: &S,
     tag_float: &str,
@@ -391,6 +486,7 @@ async fn in_memory_storage_contract() {
     run_out_of_order_insertion_contract(&store, "tag-ooo").await;
     run_time_range_and_tag_isolation_contract(&store, "tag-a", "tag-b").await;
     run_mixed_types_and_quality_contract(&store, "tag-mixed").await;
+    run_quality_code_fidelity_contract(&store, "tag-qual-trans", "tag-qual-bad").await;
     run_latest_samples_contract(&store, "tag-latest-f", "tag-latest-s", "tag-latest-empty").await;
     run_metadata_asset_crud_and_integrity_contract(&store, "mem").await;
     run_metadata_tag_contract(&store, "tag-meta").await;
@@ -416,6 +512,12 @@ async fn timescale_storage_contract() {
     )
     .await;
     run_mixed_types_and_quality_contract(&store, &format!("ts-mixed-{run_id}")).await;
+    run_quality_code_fidelity_contract(
+        &store,
+        &format!("ts-qual-trans-{run_id}"),
+        &format!("ts-qual-bad-{run_id}"),
+    )
+    .await;
     run_latest_samples_contract(
         &store,
         &format!("ts-latest-f-{run_id}"),

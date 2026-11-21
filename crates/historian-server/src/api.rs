@@ -13,7 +13,8 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
     Asset, AssetId, AssetTreeNode, AssetTreeResponse, IngestBatchRequest, IngestBatchResponse,
-    Sample, SeriesQueryResponse, Tag, TagId, TagSeries, TagWithLatest,
+    QualityCode, QualitySpan, Sample, SeriesQueryResponse, SeriesSummary, Tag, TagId, TagSeries,
+    TagWithLatest,
 };
 use tower_http::{
     cors::CorsLayer,
@@ -101,6 +102,83 @@ async fn ingest_samples(
     Ok(Json(IngestBatchResponse { accepted }))
 }
 
+fn compute_series_summary(samples: &[Sample]) -> SeriesSummary {
+    let mut min: Option<f64> = None;
+    let mut max: Option<f64> = None;
+    let mut good_count = 0usize;
+    let mut uncertain_count = 0usize;
+    let mut bad_count = 0usize;
+
+    for sample in samples {
+        match sample.quality_code {
+            QualityCode::Good => good_count += 1,
+            QualityCode::Uncertain => uncertain_count += 1,
+            QualityCode::Bad => bad_count += 1,
+        }
+
+        // Exclude Bad Quality Code Samples from numeric Min/Max summary calculations.
+        if sample.quality_code != QualityCode::Bad {
+            if let Some(v) = sample.value.as_f64().filter(|v| v.is_finite()) {
+                min = Some(match min {
+                    Some(cur) => cur.min(v),
+                    None => v,
+                });
+                max = Some(match max {
+                    Some(cur) => cur.max(v),
+                    None => v,
+                });
+            }
+        }
+    }
+
+    SeriesSummary {
+        min,
+        max,
+        last: samples.last().cloned(),
+        good_count,
+        uncertain_count,
+        bad_count,
+    }
+}
+
+fn compute_quality_spans(samples: &[Sample]) -> Vec<QualitySpan> {
+    let mut spans: Vec<QualitySpan> = Vec::new();
+    let mut active: Option<QualitySpan> = None;
+
+    for sample in samples {
+        match sample.quality_code {
+            QualityCode::Good => {
+                if let Some(span) = active.take() {
+                    spans.push(span);
+                }
+            }
+            quality @ (QualityCode::Bad | QualityCode::Uncertain) => match &mut active {
+                Some(span) if span.quality_code == quality => {
+                    span.end = sample.timestamp;
+                    span.sample_count += 1;
+                }
+                _ => {
+                    if let Some(prev) = active.take() {
+                        spans.push(prev);
+                    }
+                    active = Some(QualitySpan {
+                        quality_code: quality,
+                        start: sample.timestamp,
+                        end: sample.timestamp,
+                        sample_count: 1,
+                    });
+                }
+            },
+        }
+    }
+
+    if let Some(span) = active {
+        spans.push(span);
+    }
+
+    spans
+}
+
 async fn query_series(
     State(state): State<AppState>,
     Query(params): Query<SeriesQueryParams>,
@@ -130,9 +208,13 @@ async fn query_series(
             .ts_store
             .query_raw_samples(tag_id, params.start, params.end)
             .await?;
+        let summary = compute_series_summary(&samples);
+        let quality_spans = compute_quality_spans(&samples);
         series.push(TagSeries {
             tag_id: tag_id.to_string(),
             samples,
+            summary,
+            quality_spans,
         });
     }
 

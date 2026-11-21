@@ -131,11 +131,43 @@ pub struct IngestBatchResponse {
     pub accepted: usize,
 }
 
+/// Summary statistics for a queried Tag series, excluding `Bad` Quality Code Samples
+/// from numeric `min` and `max` calculations.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SeriesSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<Sample>,
+    #[serde(default)]
+    pub good_count: usize,
+    #[serde(default)]
+    pub uncertain_count: usize,
+    #[serde(default)]
+    pub bad_count: usize,
+}
+
+/// A contiguous time interval during which a Tag reported a non-`Good` Quality Code
+/// (`Bad` or `Uncertain`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QualitySpan {
+    pub quality_code: QualityCode,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub sample_count: usize,
+}
+
 /// Series data returned for a single Tag in `GET /api/v1/query/series`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TagSeries {
     pub tag_id: TagId,
     pub samples: Vec<Sample>,
+    #[serde(default)]
+    pub summary: SeriesSummary,
+    #[serde(default)]
+    pub quality_spans: Vec<QualitySpan>,
 }
 
 /// Response payload for `GET /api/v1/query/series`.
