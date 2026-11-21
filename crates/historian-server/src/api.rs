@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::{
+    body::Body,
     extract::{Path, Query, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
@@ -13,9 +14,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shared::{
     Asset, AssetId, AssetTreeNode, AssetTreeResponse, IngestBatchRequest, IngestBatchResponse,
-    QualityCode, QualitySpan, Sample, SeriesQueryResponse, SeriesSummary, Tag, TagId, TagSeries,
-    TagWithLatest,
+    QualityCode, Sample, SampleValue, SeriesQueryResponse, Tag, TagId, TagSeries, TagWithLatest,
 };
+use tokio_stream::wrappers::ReceiverStream;
 use tower_http::{
     cors::CorsLayer,
     decompression::RequestDecompressionLayer,
@@ -81,7 +82,6 @@ struct SeriesQueryParams {
     tag_ids: String,
     start: DateTime<Utc>,
     end: DateTime<Utc>,
-    #[allow(dead_code)]
     max_buckets: Option<usize>,
 }
 
@@ -100,83 +100,6 @@ async fn ingest_samples(
 ) -> Result<Json<IngestBatchResponse>, ApiError> {
     let accepted = state.ts_store.ingest_samples(&payload.samples).await?;
     Ok(Json(IngestBatchResponse { accepted }))
-}
-
-fn compute_series_summary(samples: &[Sample]) -> SeriesSummary {
-    let mut min: Option<f64> = None;
-    let mut max: Option<f64> = None;
-    let mut good_count = 0usize;
-    let mut uncertain_count = 0usize;
-    let mut bad_count = 0usize;
-
-    for sample in samples {
-        match sample.quality_code {
-            QualityCode::Good => good_count += 1,
-            QualityCode::Uncertain => uncertain_count += 1,
-            QualityCode::Bad => bad_count += 1,
-        }
-
-        // Exclude Bad Quality Code Samples from numeric Min/Max summary calculations.
-        if sample.quality_code != QualityCode::Bad {
-            if let Some(v) = sample.value.as_f64().filter(|v| v.is_finite()) {
-                min = Some(match min {
-                    Some(cur) => cur.min(v),
-                    None => v,
-                });
-                max = Some(match max {
-                    Some(cur) => cur.max(v),
-                    None => v,
-                });
-            }
-        }
-    }
-
-    SeriesSummary {
-        min,
-        max,
-        last: samples.last().cloned(),
-        good_count,
-        uncertain_count,
-        bad_count,
-    }
-}
-
-fn compute_quality_spans(samples: &[Sample]) -> Vec<QualitySpan> {
-    let mut spans: Vec<QualitySpan> = Vec::new();
-    let mut active: Option<QualitySpan> = None;
-
-    for sample in samples {
-        match sample.quality_code {
-            QualityCode::Good => {
-                if let Some(span) = active.take() {
-                    spans.push(span);
-                }
-            }
-            quality @ (QualityCode::Bad | QualityCode::Uncertain) => match &mut active {
-                Some(span) if span.quality_code == quality => {
-                    span.end = sample.timestamp;
-                    span.sample_count += 1;
-                }
-                _ => {
-                    if let Some(prev) = active.take() {
-                        spans.push(prev);
-                    }
-                    active = Some(QualitySpan {
-                        quality_code: quality,
-                        start: sample.timestamp,
-                        end: sample.timestamp,
-                        sample_count: 1,
-                    });
-                }
-            },
-        }
-    }
-
-    if let Some(span) = active {
-        spans.push(span);
-    }
-
-    spans
 }
 
 async fn query_series(
@@ -204,17 +127,16 @@ async fn query_series(
 
     let mut series = Vec::with_capacity(tag_ids.len());
     for tag_id in tag_ids {
-        let samples = state
+        let result = state
             .ts_store
-            .query_raw_samples(tag_id, params.start, params.end)
+            .query_series(tag_id, params.start, params.end, params.max_buckets)
             .await?;
-        let summary = compute_series_summary(&samples);
-        let quality_spans = compute_quality_spans(&samples);
         series.push(TagSeries {
             tag_id: tag_id.to_string(),
-            samples,
-            summary,
-            quality_spans,
+            samples: result.samples,
+            downsampled: result.downsampled,
+            summary: result.summary,
+            quality_spans: result.quality_spans,
         });
     }
 
@@ -441,11 +363,157 @@ async fn delete_tag(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Deserialize)]
+struct CsvExportParams {
+    tag_ids: String,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn format_sample_value_csv(value: &SampleValue) -> String {
+    match value {
+        SampleValue::Float(v) => v.to_string(),
+        SampleValue::Integer(v) => v.to_string(),
+        SampleValue::Boolean(v) => {
+            if *v {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        SampleValue::String(s) => csv_escape(s),
+    }
+}
+
+fn format_quality_code_csv(quality: QualityCode) -> &'static str {
+    match quality {
+        QualityCode::Good => "Good",
+        QualityCode::Uncertain => "Uncertain",
+        QualityCode::Bad => "Bad",
+    }
+}
+
+async fn export_csv(
+    State(state): State<AppState>,
+    Query(params): Query<CsvExportParams>,
+) -> Result<Response, ApiError> {
+    let tag_ids: Vec<String> = params
+        .tag_ids
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+
+    if tag_ids.is_empty() {
+        return Err(ApiError::BadRequest(
+            "tag_ids must contain at least one Tag ID".to_string(),
+        ));
+    }
+
+    if params.start > params.end {
+        return Err(ApiError::BadRequest(
+            "start timestamp must be <= end timestamp".to_string(),
+        ));
+    }
+
+    // Resolve Asset Path and Engineering Unit metadata per Tag up front.
+    let mut tag_meta: HashMap<String, (String, String)> = HashMap::with_capacity(tag_ids.len());
+    for tag_id in &tag_ids {
+        let meta = match state.metadata_store.get_tag(tag_id).await? {
+            Some(tag) => (tag.asset_path, tag.engineering_unit),
+            None => (tag_id.clone(), String::new()),
+        };
+        tag_meta.insert(tag_id.clone(), meta);
+    }
+
+    // Query raw Samples for each requested Tag and merge chronologically.
+    let mut all_rows: Vec<(Sample, String, String)> = Vec::new();
+    for tag_id in &tag_ids {
+        let samples = state
+            .ts_store
+            .query_raw_samples(tag_id, params.start, params.end)
+            .await?;
+        let (asset_path, engineering_unit) = tag_meta
+            .get(tag_id)
+            .cloned()
+            .unwrap_or_else(|| (tag_id.clone(), String::new()));
+        for sample in samples {
+            all_rows.push((sample, asset_path.clone(), engineering_unit.clone()));
+        }
+    }
+
+    all_rows.sort_by(|a, b| {
+        a.0.timestamp
+            .cmp(&b.0.timestamp)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<String, std::io::Error>>(16);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(
+                "timestamp,asset_path,value,engineering_unit,quality_code\n".to_string(),
+            ))
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        const CHUNK_ROWS: usize = 256;
+        for chunk in all_rows.chunks(CHUNK_ROWS) {
+            let mut buf = String::with_capacity(chunk.len() * 64);
+            for (sample, asset_path, engineering_unit) in chunk {
+                let ts = sample
+                    .timestamp
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
+                let path = csv_escape(asset_path);
+                let val = format_sample_value_csv(&sample.value);
+                let unit = csv_escape(engineering_unit);
+                let qual = format_quality_code_csv(sample.quality_code);
+                buf.push_str(&format!("{ts},{path},{val},{unit},{qual}\n"));
+            }
+            if tx.send(Ok(buf)).await.is_err() {
+                return;
+            }
+        }
+    });
+
+    let filename = format!(
+        "historian-export-{}-{}.csv",
+        params.start.format("%Y%m%dT%H%M%SZ"),
+        params.end.format("%Y%m%dT%H%M%SZ")
+    );
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    let response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/csv; charset=utf-8")
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{filename}\""),
+        )
+        .body(body)
+        .map_err(|e| ApiError::Storage(StorageError::Backend(e.to_string())))?;
+
+    Ok(response)
+}
+
 pub fn build_router(state: AppState, web_dist_dir: Option<PathBuf>) -> Router {
     let api_router = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/ingest", post(ingest_samples))
         .route("/api/v1/query/series", get(query_series))
+        .route("/api/v1/export/csv", get(export_csv))
         .route("/api/v1/assets", get(list_assets).post(create_asset))
         .route("/api/v1/assets/tree", get(get_asset_tree))
         .route(

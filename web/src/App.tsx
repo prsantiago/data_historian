@@ -2,12 +2,19 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AssetTreeNode,
   AssetTreeResponse,
+  buildCsvExportUrl,
   fetchAssetTree,
   fetchMultipleSeries,
   formatSampleValue,
   TagSeries,
   TagWithLatest,
 } from "./api";
+import {
+  computeMaxBuckets,
+  computePanRange,
+  computeWheelZoomRange,
+  type ChartLayoutMode,
+} from "./chartData";
 import { AssetExplorer } from "./components/AssetExplorer";
 import { SeriesSummaryStrip } from "./components/SeriesSummaryStrip";
 import { SystemConfigView } from "./components/SystemConfigView";
@@ -21,10 +28,12 @@ type RangePreset = {
 };
 
 const RANGE_PRESETS: RangePreset[] = [
+  { label: "5m", minutes: 5 },
   { label: "15m", minutes: 15 },
   { label: "1h", minutes: 60 },
   { label: "24h", minutes: 60 * 24 },
   { label: "7d", minutes: 60 * 24 * 7 },
+  { label: "30d", minutes: 60 * 24 * 30 },
 ];
 
 const SERIES_PALETTE = [
@@ -57,6 +66,22 @@ function collectAllTags(tree: AssetTreeResponse): TagWithLatest[] {
   return result;
 }
 
+function toUtcDatetimeLocal(date: Date): string {
+  return date.toISOString().slice(0, 16);
+}
+
+function parseUtcDatetimeLocal(value: string): Date | null {
+  if (!value) return null;
+  const parsed = new Date(`${value}:00Z`);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function makePresetWindow(minutes: number): { start: Date; end: Date } {
+  const end = new Date();
+  const start = new Date(end.getTime() - minutes * 60_000);
+  return { start, end };
+}
+
 export function App() {
   const [activeView, setActiveView] = useState<ActiveView>("trends");
   const [tree, setTree] = useState<AssetTreeResponse>({
@@ -64,7 +89,21 @@ export function App() {
     unassigned_tags: [],
   });
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
-  const [rangeMinutes, setRangeMinutes] = useState<number>(60);
+  const [activePresetMinutes, setActivePresetMinutes] = useState<number | null>(
+    60
+  );
+  const [timeRange, setTimeRange] = useState<{ start: Date; end: Date }>(() =>
+    makePresetWindow(60)
+  );
+  const [showCustomRange, setShowCustomRange] = useState<boolean>(false);
+  const [customStartInput, setCustomStartInput] = useState<string>(() =>
+    toUtcDatetimeLocal(timeRange.start)
+  );
+  const [customEndInput, setCustomEndInput] = useState<string>(() =>
+    toUtcDatetimeLocal(timeRange.end)
+  );
+  const [layoutMode, setLayoutMode] = useState<ChartLayoutMode>("multi-y");
+  const [chartWidthPx, setChartWidthPx] = useState<number>(800);
   const [seriesByTag, setSeriesByTag] = useState<Record<string, TagSeries>>({});
   const [loadingTree, setLoadingTree] = useState<boolean>(false);
   const [loadingSeries, setLoadingSeries] = useState<boolean>(false);
@@ -86,6 +125,67 @@ export function App() {
     });
     return colors;
   }, [selectedTagIds]);
+
+  const maxBuckets = useMemo(
+    () => computeMaxBuckets(chartWidthPx),
+    [chartWidthPx]
+  );
+
+  const applyTimeRange = useCallback(
+    (start: Date, end: Date, presetMinutes: number | null) => {
+      setActivePresetMinutes(presetMinutes);
+      setTimeRange({ start, end });
+      setCustomStartInput(toUtcDatetimeLocal(start));
+      setCustomEndInput(toUtcDatetimeLocal(end));
+    },
+    []
+  );
+
+  const handleSelectPreset = (minutes: number) => {
+    const next = makePresetWindow(minutes);
+    applyTimeRange(next.start, next.end, minutes);
+  };
+
+  const handleChartTimeRangeChange = useCallback(
+    (start: Date, end: Date) => {
+      applyTimeRange(start, end, null);
+    },
+    [applyTimeRange]
+  );
+
+  const handleApplyCustomRange = (e: React.FormEvent) => {
+    e.preventDefault();
+    const start = parseUtcDatetimeLocal(customStartInput);
+    const end = parseUtcDatetimeLocal(customEndInput);
+    if (!start || !end) {
+      setError("Please enter valid UTC start and end timestamps.");
+      return;
+    }
+    if (start >= end) {
+      setError("Start timestamp must be earlier than end timestamp.");
+      return;
+    }
+    setError(null);
+    applyTimeRange(start, end, null);
+  };
+
+  const handlePan = (fraction: number) => {
+    const next = computePanRange(timeRange.start, timeRange.end, fraction);
+    applyTimeRange(next.start, next.end, null);
+  };
+
+  const handleZoomOut = () => {
+    const midSec =
+      (timeRange.start.getTime() + timeRange.end.getTime()) / 2000;
+    const next = computeWheelZoomRange(
+      timeRange.start,
+      timeRange.end,
+      midSec,
+      false,
+      0.5
+    );
+    applyTimeRange(next.start, next.end, null);
+  };
 
   const loadAssetTree = useCallback(async () => {
     setLoadingTree(true);
@@ -122,9 +222,12 @@ export function App() {
     setLoadingSeries(true);
     setError(null);
     try {
-      const end = new Date();
-      const start = new Date(end.getTime() - rangeMinutes * 60_000);
-      const results = await fetchMultipleSeries(selectedTagIds, start, end);
+      const results = await fetchMultipleSeries(
+        selectedTagIds,
+        timeRange.start,
+        timeRange.end,
+        maxBuckets
+      );
       const next: Record<string, TagSeries> = {};
       for (const s of results) {
         next[s.tag_id] = s;
@@ -135,7 +238,7 @@ export function App() {
     } finally {
       setLoadingSeries(false);
     }
-  }, [selectedTagIds, rangeMinutes]);
+  }, [selectedTagIds, timeRange.start, timeRange.end, maxBuckets]);
 
   useEffect(() => {
     if (activeView === "trends") {
@@ -172,6 +275,15 @@ export function App() {
     (acc, s) => acc + s.samples.length,
     0
   );
+
+  const isDownsampled = selectedTagIds.some(
+    (id) => seriesByTag[id]?.downsampled === true
+  );
+
+  const csvExportUrl = useMemo(() => {
+    if (selectedTagIds.length === 0) return null;
+    return buildCsvExportUrl(selectedTagIds, timeRange.start, timeRange.end);
+  }, [selectedTagIds, timeRange.start, timeRange.end]);
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100">
@@ -226,45 +338,183 @@ export function App() {
             </div>
 
             <div className="space-y-4">
-              <section className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3">
-                <div className="flex flex-wrap items-center gap-3">
-                  <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
-                    Time Range
-                  </span>
-                  <div className="flex rounded border border-slate-700 bg-slate-950 p-0.5">
-                    {RANGE_PRESETS.map((preset) => (
+              <section className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/60 px-4 py-3">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-medium uppercase tracking-wider text-slate-400">
+                      Range
+                    </span>
+                    <div className="flex rounded border border-slate-700 bg-slate-950 p-0.5">
+                      {RANGE_PRESETS.map((preset) => (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => handleSelectPreset(preset.minutes)}
+                          className={`rounded px-2.5 py-1 text-xs font-medium transition ${
+                            activePresetMinutes === preset.minutes
+                              ? "bg-sky-500 text-slate-950"
+                              : "text-slate-300 hover:bg-slate-800"
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
                       <button
-                        key={preset.label}
                         type="button"
-                        onClick={() => setRangeMinutes(preset.minutes)}
-                        className={`rounded px-3 py-1 text-xs font-medium transition ${
-                          rangeMinutes === preset.minutes
+                        onClick={() => setShowCustomRange((prev) => !prev)}
+                        className={`rounded px-2.5 py-1 text-xs font-medium transition ${
+                          showCustomRange || activePresetMinutes === null
+                            ? "bg-slate-700 text-slate-100"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                      >
+                        Custom
+                      </button>
+                    </div>
+
+                    <div className="flex items-center rounded border border-slate-700 bg-slate-950 p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handlePan(-0.25)}
+                        title="Pan earlier"
+                        className="rounded px-2 py-1 text-slate-300 hover:bg-slate-800"
+                      >
+                        ◀
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleZoomOut}
+                        title="Zoom out 2×"
+                        className="rounded px-2 py-1 text-slate-300 hover:bg-slate-800"
+                      >
+                        −
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handlePan(0.25)}
+                        title="Pan later"
+                        className="rounded px-2 py-1 text-slate-300 hover:bg-slate-800"
+                      >
+                        ▶
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div
+                      role="group"
+                      aria-label="Chart Layout Mode"
+                      className="flex rounded border border-slate-700 bg-slate-950 p-0.5 text-xs font-medium"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setLayoutMode("multi-y")}
+                        className={`rounded px-2.5 py-1 transition ${
+                          layoutMode === "multi-y"
                             ? "bg-sky-500 text-slate-950"
                             : "text-slate-300 hover:bg-slate-800"
                         }`}
                       >
-                        {preset.label}
+                        Multi-Y
                       </button>
-                    ))}
+                      <button
+                        type="button"
+                        onClick={() => setLayoutMode("stacked")}
+                        className={`rounded px-2.5 py-1 transition ${
+                          layoutMode === "stacked"
+                            ? "bg-sky-500 text-slate-950"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                      >
+                        Stacked
+                      </button>
+                    </div>
+
+                    <span className="text-xs text-slate-400">
+                      {totalSamples} Sample{totalSamples === 1 ? "" : "s"}
+                    </span>
+                    {totalSamples > 0 && (
+                      <span
+                        data-testid="downsampling-badge"
+                        className={`rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                          isDownsampled
+                            ? "bg-violet-500/20 text-violet-300"
+                            : "bg-slate-800 text-slate-400"
+                        }`}
+                      >
+                        {isDownsampled ? "Downsampled" : "Raw"}
+                      </span>
+                    )}
+
+                    {csvExportUrl ? (
+                      <a
+                        href={csvExportUrl}
+                        download
+                        data-testid="csv-export-button"
+                        className="rounded border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-100 transition hover:bg-slate-700"
+                      >
+                        Export CSV
+                      </a>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled
+                        data-testid="csv-export-button"
+                        className="rounded border border-slate-800 bg-slate-900 px-3 py-1.5 text-xs font-medium text-slate-500"
+                      >
+                        Export CSV
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadAssetTree();
+                        if (activePresetMinutes !== null) {
+                          handleSelectPreset(activePresetMinutes);
+                        } else {
+                          void loadSeries();
+                        }
+                      }}
+                      disabled={loadingSeries}
+                      className="rounded bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
+                    >
+                      {loadingSeries ? "Loading..." : "Refresh"}
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <span className="text-xs text-slate-400">
-                    {totalSamples} Sample{totalSamples === 1 ? "" : "s"}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void loadAssetTree();
-                      void loadSeries();
-                    }}
-                    disabled={loadingSeries}
-                    className="rounded bg-sky-500 px-3.5 py-1.5 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
+                {showCustomRange && (
+                  <form
+                    onSubmit={handleApplyCustomRange}
+                    className="flex flex-wrap items-end gap-3 border-t border-slate-800 pt-3 text-xs"
                   >
-                    {loadingSeries ? "Loading..." : "Refresh"}
-                  </button>
-                </div>
+                    <label className="flex flex-col gap-1 text-slate-400">
+                      Start (UTC)
+                      <input
+                        type="datetime-local"
+                        value={customStartInput}
+                        onChange={(e) => setCustomStartInput(e.target.value)}
+                        className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-slate-400">
+                      End (UTC)
+                      <input
+                        type="datetime-local"
+                        value={customEndInput}
+                        onChange={(e) => setCustomEndInput(e.target.value)}
+                        className="rounded border border-slate-700 bg-slate-950 px-2.5 py-1 text-slate-100"
+                      />
+                    </label>
+                    <button
+                      type="submit"
+                      className="rounded bg-sky-500 px-3 py-1.5 font-semibold text-slate-950 hover:bg-sky-400"
+                    >
+                      Apply Range
+                    </button>
+                  </form>
+                )}
               </section>
 
               {error && (
@@ -324,7 +574,13 @@ export function App() {
                 </div>
               )}
 
-              <TrendChart seriesList={plottedSeries} />
+              <TrendChart
+                seriesList={plottedSeries}
+                layoutMode={layoutMode}
+                timeRange={timeRange}
+                onTimeRangeChange={handleChartTimeRangeChange}
+                onChartWidthChange={setChartWidthPx}
+              />
 
               <SeriesSummaryStrip seriesList={plottedSeries} />
             </div>
