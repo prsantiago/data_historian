@@ -53,9 +53,27 @@ export interface AssetTreeResponse {
   unassigned_tags?: TagWithLatest[];
 }
 
+export interface SeriesSummary {
+  min?: number | null;
+  max?: number | null;
+  last?: Sample | null;
+  good_count: number;
+  uncertain_count: number;
+  bad_count: number;
+}
+
+export interface QualitySpan {
+  quality_code: QualityCode;
+  start: string;
+  end: string;
+  sample_count: number;
+}
+
 export interface TagSeries {
   tag_id: string;
   samples: Sample[];
+  summary: SeriesSummary;
+  quality_spans: QualitySpan[];
 }
 
 export interface SeriesQueryResponse {

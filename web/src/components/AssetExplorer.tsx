@@ -58,9 +58,22 @@ function qualityColorClass(quality?: string): string {
     case "Uncertain":
       return "text-amber-300";
     case "Bad":
-      return "text-rose-300";
+      return "text-rose-400 font-semibold";
     default:
       return "text-slate-400";
+  }
+}
+
+function qualityDotClass(quality?: string): string {
+  switch (quality) {
+    case "Good":
+      return "bg-emerald-400";
+    case "Uncertain":
+      return "bg-amber-400";
+    case "Bad":
+      return "bg-rose-500";
+    default:
+      return "bg-slate-600";
   }
 }
 
@@ -122,13 +135,29 @@ export function AssetExplorer({
           />
           <span className="truncate font-medium">{tag.name}</span>
         </span>
-        <span
-          className={`shrink-0 font-mono text-[11px] ${qualityColorClass(
-            latest?.quality_code
-          )}`}
-        >
-          {latest ? formatSampleValue(latest) : "—"}
-          {tag.engineering_unit ? ` ${tag.engineering_unit}` : ""}
+        <span className="flex shrink-0 items-center gap-1.5">
+          <span
+            data-testid={`explorer-tag-quality-${tag.id}`}
+            data-quality={latest?.quality_code ?? "None"}
+            title={`Quality Code: ${latest?.quality_code ?? "No Samples"}`}
+            aria-label={`Quality Code: ${latest?.quality_code ?? "No Samples"}`}
+            className={`h-2 w-2 shrink-0 rounded-full ${qualityDotClass(
+              latest?.quality_code
+            )}`}
+          />
+          <span
+            className={`font-mono text-[11px] ${qualityColorClass(
+              latest?.quality_code
+            )}`}
+          >
+            {latest
+              ? latest.quality_code === "Bad"
+                ? "BAD"
+                : `${formatSampleValue(latest)}${
+                    tag.engineering_unit ? ` ${tag.engineering_unit}` : ""
+                  }`
+              : "—"}
+          </span>
         </span>
       </button>
     );

@@ -5,10 +5,11 @@ import {
   fetchAssetTree,
   fetchMultipleSeries,
   formatSampleValue,
-  Sample,
+  TagSeries,
   TagWithLatest,
 } from "./api";
 import { AssetExplorer } from "./components/AssetExplorer";
+import { SeriesSummaryStrip } from "./components/SeriesSummaryStrip";
 import { SystemConfigView } from "./components/SystemConfigView";
 import { PlottedSeries, TrendChart } from "./components/TrendChart";
 
@@ -64,9 +65,7 @@ export function App() {
   });
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [rangeMinutes, setRangeMinutes] = useState<number>(60);
-  const [samplesByTag, setSamplesByTag] = useState<Record<string, Sample[]>>(
-    {}
-  );
+  const [seriesByTag, setSeriesByTag] = useState<Record<string, TagSeries>>({});
   const [loadingTree, setLoadingTree] = useState<boolean>(false);
   const [loadingSeries, setLoadingSeries] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -117,7 +116,7 @@ export function App() {
 
   const loadSeries = useCallback(async () => {
     if (selectedTagIds.length === 0) {
-      setSamplesByTag({});
+      setSeriesByTag({});
       return;
     }
     setLoadingSeries(true);
@@ -126,11 +125,11 @@ export function App() {
       const end = new Date();
       const start = new Date(end.getTime() - rangeMinutes * 60_000);
       const results = await fetchMultipleSeries(selectedTagIds, start, end);
-      const next: Record<string, Sample[]> = {};
+      const next: Record<string, TagSeries> = {};
       for (const s of results) {
-        next[s.tag_id] = s.samples;
+        next[s.tag_id] = s;
       }
-      setSamplesByTag(next);
+      setSeriesByTag(next);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to load Samples");
     } finally {
@@ -155,16 +154,19 @@ export function App() {
   const plottedSeries: PlottedSeries[] = useMemo(() => {
     return selectedTagIds.map((tagId, idx) => {
       const meta = tagMap.get(tagId);
+      const series = seriesByTag[tagId];
       return {
         tagId,
         label: meta?.name ?? tagId,
         engineeringUnit: meta?.engineering_unit || undefined,
         interpolationMode: meta?.interpolation_mode ?? "linear",
         color: SERIES_PALETTE[idx % SERIES_PALETTE.length],
-        samples: samplesByTag[tagId] ?? [],
+        samples: series?.samples ?? [],
+        summary: series?.summary,
+        qualitySpans: series?.quality_spans ?? [],
       };
     });
-  }, [selectedTagIds, tagMap, samplesByTag]);
+  }, [selectedTagIds, tagMap, seriesByTag]);
 
   const totalSamples = plottedSeries.reduce(
     (acc, s) => acc + s.samples.length,
@@ -290,11 +292,22 @@ export function App() {
                           {meta?.name ?? tagId}
                         </span>
                         {latest && (
-                          <span className="font-mono text-slate-300">
-                            {formatSampleValue(latest)}
-                            {meta?.engineering_unit
-                              ? ` ${meta.engineering_unit}`
-                              : ""}
+                          <span
+                            className={`font-mono ${
+                              latest.quality_code === "Bad"
+                                ? "font-semibold text-rose-400"
+                                : latest.quality_code === "Uncertain"
+                                  ? "text-amber-300"
+                                  : "text-slate-300"
+                            }`}
+                          >
+                            {latest.quality_code === "Bad"
+                              ? "BAD"
+                              : `${formatSampleValue(latest)}${
+                                  meta?.engineering_unit
+                                    ? ` ${meta.engineering_unit}`
+                                    : ""
+                                }`}
                           </span>
                         )}
                         <button
@@ -312,6 +325,8 @@ export function App() {
               )}
 
               <TrendChart seriesList={plottedSeries} />
+
+              <SeriesSummaryStrip seriesList={plottedSeries} />
             </div>
           </div>
         ) : (

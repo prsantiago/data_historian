@@ -663,3 +663,305 @@ async fn mixed_type_samples_round_trip_via_http_api() {
     assert_eq!(queried.series[2].samples, vec![samples[2].clone()]);
     assert_eq!(queried.series[3].samples, vec![samples[3].clone()]);
 }
+
+#[tokio::test]
+async fn query_series_excludes_bad_samples_from_summary_and_returns_quality_spans() {
+    let app = test_app();
+    let t0 = Utc.with_ymd_and_hms(2026, 2, 1, 14, 0, 0).unwrap();
+    let t = |sec: i64| t0 + Duration::seconds(sec);
+
+    // Mixed quality sequence on "boiler-temp":
+    // t+0: Good 50.0
+    // t+1: Uncertain 55.0
+    // t+2: Bad -9999.0   (must NOT pull min down!)
+    // t+3: Bad 99999.0   (must NOT pull max up!)
+    // t+4: Good 52.0
+    // t+5: Uncertain 58.0
+    // t+6: Uncertain 60.0
+    // t+7: Bad 0.0       (single-sample Bad gap at the end)
+    //
+    // All-Bad sequence on "broken-sensor":
+    // t+0: Bad -1.0
+    // t+2: Bad -2.0
+    let batch = IngestBatchRequest {
+        samples: vec![
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(0),
+                value: SampleValue::Float(50.0),
+                quality_code: QualityCode::Good,
+                raw_status_code: Some(0),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(1),
+                value: SampleValue::Float(55.0),
+                quality_code: QualityCode::Uncertain,
+                raw_status_code: Some(0x4000_0000),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(2),
+                value: SampleValue::Float(-9999.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8000_0000),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(3),
+                value: SampleValue::Float(99999.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8000_0000),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(4),
+                value: SampleValue::Float(52.0),
+                quality_code: QualityCode::Good,
+                raw_status_code: Some(0),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(5),
+                value: SampleValue::Float(58.0),
+                quality_code: QualityCode::Uncertain,
+                raw_status_code: Some(0x4000_0000),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(6),
+                value: SampleValue::Float(60.0),
+                quality_code: QualityCode::Uncertain,
+                raw_status_code: Some(0x4000_0000),
+            },
+            Sample {
+                tag_id: "boiler-temp".to_string(),
+                timestamp: t(7),
+                value: SampleValue::Float(0.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8032_0000),
+            },
+            Sample {
+                tag_id: "broken-sensor".to_string(),
+                timestamp: t(0),
+                value: SampleValue::Float(-1.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8000_0000),
+            },
+            Sample {
+                tag_id: "broken-sensor".to_string(),
+                timestamp: t(2),
+                value: SampleValue::Float(-2.0),
+                quality_code: QualityCode::Bad,
+                raw_status_code: Some(0x8000_0000),
+            },
+        ],
+    };
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&batch).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let uri = format!(
+        "/api/v1/query/series?tag_ids=boiler-temp,broken-sensor,empty-tag&start={}&end={}",
+        t(0).to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        t(10).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    );
+    let res = app
+        .clone()
+        .oneshot(Request::builder().uri(&uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let queried: SeriesQueryResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(queried.series.len(), 3);
+
+    // 1. boiler-temp: Bad values (-9999.0, 99999.0, 0.0) excluded from min/max.
+    let boiler = &queried.series[0];
+    assert_eq!(boiler.tag_id, "boiler-temp");
+    assert_eq!(boiler.samples.len(), 8);
+    assert_eq!(boiler.summary.min, Some(50.0));
+    assert_eq!(boiler.summary.max, Some(60.0));
+    assert_eq!(boiler.summary.good_count, 2);
+    assert_eq!(boiler.summary.uncertain_count, 3);
+    assert_eq!(boiler.summary.bad_count, 3);
+    let last = boiler.summary.last.as_ref().expect("last sample present");
+    assert_eq!(last.timestamp, t(7));
+    assert_eq!(last.quality_code, QualityCode::Bad);
+    assert_eq!(last.raw_status_code, Some(0x8032_0000));
+
+    // Contiguous non-Good Quality Code spans in chronological order:
+    // [t+1..t+1 Uncertain (1)], [t+2..t+3 Bad (2)], [t+5..t+6 Uncertain (2)], [t+7..t+7 Bad (1)]
+    assert_eq!(boiler.quality_spans.len(), 4);
+    assert_eq!(boiler.quality_spans[0].quality_code, QualityCode::Uncertain);
+    assert_eq!(boiler.quality_spans[0].start, t(1));
+    assert_eq!(boiler.quality_spans[0].end, t(1));
+    assert_eq!(boiler.quality_spans[0].sample_count, 1);
+
+    assert_eq!(boiler.quality_spans[1].quality_code, QualityCode::Bad);
+    assert_eq!(boiler.quality_spans[1].start, t(2));
+    assert_eq!(boiler.quality_spans[1].end, t(3));
+    assert_eq!(boiler.quality_spans[1].sample_count, 2);
+
+    assert_eq!(boiler.quality_spans[2].quality_code, QualityCode::Uncertain);
+    assert_eq!(boiler.quality_spans[2].start, t(5));
+    assert_eq!(boiler.quality_spans[2].end, t(6));
+    assert_eq!(boiler.quality_spans[2].sample_count, 2);
+
+    assert_eq!(boiler.quality_spans[3].quality_code, QualityCode::Bad);
+    assert_eq!(boiler.quality_spans[3].start, t(7));
+    assert_eq!(boiler.quality_spans[3].end, t(7));
+    assert_eq!(boiler.quality_spans[3].sample_count, 1);
+
+    // 2. broken-sensor: all Bad -> min/max must be None, bad_count = 2, single Bad span [t+0..t+2].
+    let broken = &queried.series[1];
+    assert_eq!(broken.summary.min, None);
+    assert_eq!(broken.summary.max, None);
+    assert_eq!(broken.summary.good_count, 0);
+    assert_eq!(broken.summary.uncertain_count, 0);
+    assert_eq!(broken.summary.bad_count, 2);
+    assert_eq!(
+        broken.summary.last.as_ref().unwrap().quality_code,
+        QualityCode::Bad
+    );
+    assert_eq!(broken.quality_spans.len(), 1);
+    assert_eq!(broken.quality_spans[0].quality_code, QualityCode::Bad);
+    assert_eq!(broken.quality_spans[0].start, t(0));
+    assert_eq!(broken.quality_spans[0].end, t(2));
+    assert_eq!(broken.quality_spans[0].sample_count, 2);
+
+    // 3. empty-tag: no Samples -> empty summary and no spans.
+    let empty = &queried.series[2];
+    assert_eq!(empty.summary.min, None);
+    assert_eq!(empty.summary.max, None);
+    assert_eq!(empty.summary.last, None);
+    assert_eq!(empty.summary.bad_count, 0);
+    assert!(empty.quality_spans.is_empty());
+}
+
+#[tokio::test]
+async fn asset_tree_exposes_latest_quality_code_per_tag() {
+    let app = test_app();
+    let t0 = Utc.with_ymd_and_hms(2026, 2, 1, 15, 0, 0).unwrap();
+
+    let site = Asset {
+        id: "site-q".to_string(),
+        name: "Quality Site".to_string(),
+        parent_id: None,
+        asset_path: "QualitySite".to_string(),
+    };
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/assets")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&site).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    let tags = [
+        ("tag-good", "Good Tag", QualityCode::Good),
+        ("tag-uncertain", "Uncertain Tag", QualityCode::Uncertain),
+        ("tag-bad", "Bad Tag", QualityCode::Bad),
+    ];
+
+    for (id, name, _) in &tags {
+        let tag = Tag {
+            id: (*id).to_string(),
+            name: (*name).to_string(),
+            asset_id: Some("site-q".to_string()),
+            asset_path: format!("QualitySite/{id}"),
+            engineering_unit: "°C".to_string(),
+            data_type: DataType::Float,
+            interpolation_mode: InterpolationMode::Linear,
+            deadband: 0.0,
+            heartbeat_interval_ms: 0,
+            source_address: format!("ns=2;s={id}"),
+        };
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&tag).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    let ingest = IngestBatchRequest {
+        samples: tags
+            .iter()
+            .map(|(id, _, quality)| Sample {
+                tag_id: (*id).to_string(),
+                timestamp: t0,
+                value: SampleValue::Float(42.0),
+                quality_code: *quality,
+                raw_status_code: None,
+            })
+            .collect(),
+    };
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/ingest")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&ingest).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/assets/tree")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let tree: AssetTreeResponse = serde_json::from_slice(&body).unwrap();
+    let site_tags = &tree.assets[0].tags;
+    for (id, _, expected_quality) in &tags {
+        let found = site_tags
+            .iter()
+            .find(|t| t.tag.id == *id)
+            .expect("tag in asset tree");
+        assert_eq!(
+            found.latest_sample.as_ref().unwrap().quality_code,
+            *expected_quality
+        );
+    }
+}
