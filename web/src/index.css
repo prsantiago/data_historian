@@ -1,0 +1,11 @@
+@import "tailwindcss";
+@import "uplot/dist/uPlot.min.css";
+
+.uplot {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.u-legend {
+  color: #cbd5e1;
+  font-size: 0.75rem;
+}
