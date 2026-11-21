@@ -6,12 +6,13 @@ use axum::{
 };
 use chrono::{Duration, TimeZone, Utc};
 use historian_server::{
-    api::{build_router, AppState},
+    api::{build_router, build_router_with_collector_timeout, AppState},
     storage::memory::InMemoryStore,
 };
 use shared::{
-    Asset, AssetTreeResponse, DataType, IngestBatchRequest, IngestBatchResponse, InterpolationMode,
-    QualityCode, Sample, SampleValue, SeriesQueryResponse, Tag, TagWithLatest,
+    Asset, AssetTreeResponse, CollectorHealth, CollectorHeartbeat, CollectorStatus, DataType,
+    IngestBatchRequest, IngestBatchResponse, InterpolationMode, QualityCode, Sample, SampleValue,
+    SeriesQueryResponse, Tag, TagWithLatest,
 };
 use tower::ServiceExt;
 
@@ -1248,4 +1249,85 @@ async fn export_csv_streams_valid_csv_with_iso_timestamps_asset_paths_units_and_
         .await
         .unwrap();
     assert_eq!(bad_res.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn collector_heartbeat_registers_health_and_marks_stale_collectors_offline() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState {
+        ts_store: store.clone(),
+        metadata_store: store,
+    };
+    let app = build_router_with_collector_timeout(state, None, Duration::milliseconds(60));
+
+    let ack_time = Utc::now();
+    let heartbeat = CollectorHeartbeat {
+        collector_id: "edge-line-1".to_string(),
+        status: CollectorStatus::ReplayingBacklog,
+        samples_per_sec: 128.5,
+        backlog_count: 54,
+        buffer_disk_bytes: 32_768,
+        source_connected: true,
+        last_ack_at: Some(ack_time),
+        evicted_samples: 0,
+    };
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/collectors/heartbeat")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&heartbeat).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Immediately listing collectors reports the live ReplayingBacklog status.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/collectors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let collectors: Vec<CollectorHealth> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(collectors.len(), 1);
+    assert_eq!(collectors[0].collector_id, "edge-line-1");
+    assert_eq!(collectors[0].status, CollectorStatus::ReplayingBacklog);
+    assert_eq!(collectors[0].backlog_count, 54);
+    assert_eq!(collectors[0].buffer_disk_bytes, 32_768);
+    assert!(collectors[0].source_connected);
+
+    // Wait past the stale threshold -> Historian Server marks collector Offline automatically.
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/collectors")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let stale: Vec<CollectorHealth> = serde_json::from_slice(&body).unwrap();
+    assert_eq!(stale.len(), 1);
+    assert_eq!(stale[0].status, CollectorStatus::Offline);
+    assert_eq!(stale[0].samples_per_sec, 0.0);
 }

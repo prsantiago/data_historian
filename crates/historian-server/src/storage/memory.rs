@@ -3,7 +3,7 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use shared::{Asset, AssetId, QualityCode, Sample, Tag, TagId};
+use shared::{Asset, AssetId, CollectorHealth, CollectorId, QualityCode, Sample, Tag, TagId};
 
 use super::{
     bucket_width_micros, compute_quality_spans, compute_series_summary, DownsampledSeries,
@@ -15,6 +15,7 @@ pub struct InMemoryStore {
     samples: RwLock<HashMap<TagId, BTreeMap<DateTime<Utc>, Sample>>>,
     assets: RwLock<BTreeMap<AssetId, Asset>>,
     tags: RwLock<BTreeMap<TagId, Tag>>,
+    collectors: RwLock<BTreeMap<CollectorId, CollectorHealth>>,
 }
 
 impl InMemoryStore {
@@ -403,5 +404,25 @@ impl MetadataStore for InMemoryStore {
             .write()
             .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
         Ok(guard.remove(tag_id).is_some())
+    }
+
+    async fn upsert_collector_health(
+        &self,
+        health: &CollectorHealth,
+    ) -> Result<CollectorHealth, StorageError> {
+        let mut guard = self
+            .collectors
+            .write()
+            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        guard.insert(health.collector_id.clone(), health.clone());
+        Ok(health.clone())
+    }
+
+    async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError> {
+        let guard = self
+            .collectors
+            .read()
+            .map_err(|e| StorageError::Backend(format!("lock poisoned: {e}")))?;
+        Ok(guard.values().cloned().collect())
     }
 }

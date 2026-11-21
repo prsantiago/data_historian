@@ -7,6 +7,9 @@ pub type TagId = String;
 /// Canonical identifier for an Asset.
 pub type AssetId = String;
 
+/// Canonical identifier for an Edge Collector instance.
+pub type CollectorId = String;
+
 /// Operational trustworthiness status attached to every Sample.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum QualityCode {
@@ -176,4 +179,43 @@ pub struct TagSeries {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SeriesQueryResponse {
     pub series: Vec<TagSeries>,
+}
+
+/// Operational connectivity state of an Edge Collector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CollectorStatus {
+    Online,
+    ReplayingBacklog,
+    Offline,
+}
+
+/// Heartbeat payload posted periodically by an Edge Collector (`POST /api/v1/collectors/heartbeat`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectorHeartbeat {
+    pub collector_id: CollectorId,
+    pub status: CollectorStatus,
+    pub samples_per_sec: f64,
+    pub backlog_count: u64,
+    pub buffer_disk_bytes: u64,
+    pub source_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub evicted_samples: u64,
+}
+
+/// Persisted and reported operational health of an Edge Collector (`GET /api/v1/collectors`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CollectorHealth {
+    pub collector_id: CollectorId,
+    pub status: CollectorStatus,
+    pub samples_per_sec: f64,
+    pub backlog_count: u64,
+    pub buffer_disk_bytes: u64,
+    pub source_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ack_at: Option<DateTime<Utc>>,
+    pub last_heartbeat_at: DateTime<Utc>,
+    #[serde(default)]
+    pub evicted_samples: u64,
 }

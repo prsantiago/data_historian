@@ -9,7 +9,9 @@ use std::time::Duration;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_ENCODING, CONTENT_TYPE};
-use shared::{IngestBatchRequest, IngestBatchResponse, Sample, Tag};
+use shared::{
+    CollectorHealth, CollectorHeartbeat, IngestBatchRequest, IngestBatchResponse, Sample, Tag,
+};
 use thiserror::Error;
 
 /// HTTP header carrying the unique identity of an Edge Collector instance.
@@ -40,6 +42,14 @@ impl HistorianHttpClient {
         base_url: impl Into<String>,
         collector_id: impl Into<String>,
     ) -> Result<Self, HttpClientError> {
+        Self::with_timeout(base_url, collector_id, Duration::from_secs(15))
+    }
+
+    pub fn with_timeout(
+        base_url: impl Into<String>,
+        collector_id: impl Into<String>,
+        request_timeout: Duration,
+    ) -> Result<Self, HttpClientError> {
         let base_url = base_url.into().trim_end_matches('/').to_owned();
         if base_url.is_empty() {
             return Err(HttpClientError::InvalidConfig(
@@ -59,10 +69,11 @@ impl HistorianHttpClient {
         })?;
         default_headers.insert(COLLECTOR_ID_HEADER, id_header);
 
+        let connect_timeout = request_timeout.min(Duration::from_secs(5));
         let client = reqwest::Client::builder()
             .default_headers(default_headers)
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(connect_timeout)
+            .timeout(request_timeout)
             .build()?;
 
         Ok(Self {
@@ -140,5 +151,24 @@ impl HistorianHttpClient {
 
         let ack = resp.json::<IngestBatchResponse>().await?;
         Ok(ack)
+    }
+
+    /// Post an operational health heartbeat (`POST /api/v1/collectors/heartbeat`).
+    pub async fn post_heartbeat(
+        &self,
+        heartbeat: &CollectorHeartbeat,
+    ) -> Result<CollectorHealth, HttpClientError> {
+        let url = format!("{}/api/v1/collectors/heartbeat", self.base_url);
+        let resp = self.client.post(&url).json(heartbeat).send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(HttpClientError::HttpStatus {
+                status: status.as_u16(),
+                body,
+            });
+        }
+        let health = resp.json::<CollectorHealth>().await?;
+        Ok(health)
     }
 }

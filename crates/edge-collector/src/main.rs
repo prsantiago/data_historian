@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +52,22 @@ struct Cli {
     /// Optional Tag ID / Asset Path prefix filter for running multiple concurrent collectors.
     #[arg(long, env = "TAG_PREFIX")]
     tag_prefix: Option<String>,
+
+    /// Path to the local SQLite (WAL mode) Store-and-Forward Buffer file.
+    #[arg(
+        long,
+        env = "EDGE_BUFFER_PATH",
+        default_value = "edge-collector-buffer.db"
+    )]
+    buffer_path: PathBuf,
+
+    /// Maximum disk quota in megabytes for the Store-and-Forward Buffer.
+    #[arg(long, env = "MAX_DISK_MB", default_value_t = 256)]
+    max_disk_mb: u64,
+
+    /// Interval in milliseconds for posting Collector Health heartbeats to the Historian Server.
+    #[arg(long, env = "HEARTBEAT_INTERVAL_MS", default_value_t = 5_000)]
+    heartbeat_interval_ms: u64,
 }
 
 #[tokio::main]
@@ -85,6 +102,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             batch_max_size: cli.batch_max_size,
             batch_flush_interval: Duration::from_millis(cli.batch_flush_interval_ms),
             tag_prefix: cli.tag_prefix,
+            buffer_path: cli.buffer_path,
+            buffer_max_bytes: cli.max_disk_mb.saturating_mul(1024 * 1024),
+            heartbeat_interval: Duration::from_millis(cli.heartbeat_interval_ms),
+            ..Default::default()
         },
         driver,
     )?;

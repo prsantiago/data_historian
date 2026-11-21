@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use shared::{
-    Asset, DataType, InterpolationMode, QualityCode, QualitySpan, Sample, SampleValue,
-    SeriesSummary, Tag, TagId,
+    Asset, CollectorHealth, CollectorStatus, DataType, InterpolationMode, QualityCode, QualitySpan,
+    Sample, SampleValue, SeriesSummary, Tag, TagId,
 };
 use sqlx::{PgPool, Row};
 
@@ -117,6 +117,44 @@ fn str_to_interpolation(s: &str) -> Result<InterpolationMode, StorageError> {
             "unknown interpolation_mode in database: {other}"
         ))),
     }
+}
+
+fn collector_status_to_str(status: CollectorStatus) -> &'static str {
+    match status {
+        CollectorStatus::Online => "Online",
+        CollectorStatus::ReplayingBacklog => "ReplayingBacklog",
+        CollectorStatus::Offline => "Offline",
+    }
+}
+
+fn str_to_collector_status(s: &str) -> Result<CollectorStatus, StorageError> {
+    match s {
+        "Online" => Ok(CollectorStatus::Online),
+        "ReplayingBacklog" => Ok(CollectorStatus::ReplayingBacklog),
+        "Offline" => Ok(CollectorStatus::Offline),
+        other => Err(StorageError::Backend(format!(
+            "unknown collector status in database: {other}"
+        ))),
+    }
+}
+
+fn row_to_collector_health(row: &sqlx::postgres::PgRow) -> Result<CollectorHealth, StorageError> {
+    let status_str: String = row.get("status");
+    let backlog_count: i64 = row.get("backlog_count");
+    let buffer_disk_bytes: i64 = row.get("buffer_disk_bytes");
+    let evicted_samples: i64 = row.get("evicted_samples");
+
+    Ok(CollectorHealth {
+        collector_id: row.get("collector_id"),
+        status: str_to_collector_status(&status_str)?,
+        samples_per_sec: row.get("samples_per_sec"),
+        backlog_count: backlog_count.max(0) as u64,
+        buffer_disk_bytes: buffer_disk_bytes.max(0) as u64,
+        source_connected: row.get("source_connected"),
+        last_ack_at: row.get("last_ack_at"),
+        last_heartbeat_at: row.get("last_heartbeat_at"),
+        evicted_samples: evicted_samples.max(0) as u64,
+    })
 }
 
 fn row_to_sample(row: &sqlx::postgres::PgRow) -> Result<Sample, StorageError> {
@@ -850,5 +888,70 @@ impl MetadataStore for TimescaleStore {
             .map_err(|e| StorageError::Backend(format!("failed to delete tag: {e}")))?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn upsert_collector_health(
+        &self,
+        health: &CollectorHealth,
+    ) -> Result<CollectorHealth, StorageError> {
+        let row = sqlx::query(
+            r#"
+            INSERT INTO collector_health (
+                collector_id,
+                status,
+                samples_per_sec,
+                backlog_count,
+                buffer_disk_bytes,
+                source_connected,
+                last_ack_at,
+                last_heartbeat_at,
+                evicted_samples
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            ON CONFLICT (collector_id) DO UPDATE SET
+                status = EXCLUDED.status,
+                samples_per_sec = EXCLUDED.samples_per_sec,
+                backlog_count = EXCLUDED.backlog_count,
+                buffer_disk_bytes = EXCLUDED.buffer_disk_bytes,
+                source_connected = EXCLUDED.source_connected,
+                last_ack_at = EXCLUDED.last_ack_at,
+                last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                evicted_samples = EXCLUDED.evicted_samples
+            RETURNING
+                collector_id, status, samples_per_sec, backlog_count, buffer_disk_bytes,
+                source_connected, last_ack_at, last_heartbeat_at, evicted_samples
+            "#,
+        )
+        .bind(&health.collector_id)
+        .bind(collector_status_to_str(health.status))
+        .bind(health.samples_per_sec)
+        .bind(health.backlog_count as i64)
+        .bind(health.buffer_disk_bytes as i64)
+        .bind(health.source_connected)
+        .bind(health.last_ack_at)
+        .bind(health.last_heartbeat_at)
+        .bind(health.evicted_samples as i64)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to upsert collector health: {e}")))?;
+
+        row_to_collector_health(&row)
+    }
+
+    async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                collector_id, status, samples_per_sec, backlog_count, buffer_disk_bytes,
+                source_connected, last_ack_at, last_heartbeat_at, evicted_samples
+            FROM collector_health
+            ORDER BY collector_id ASC
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StorageError::Backend(format!("failed to list collector health: {e}")))?;
+
+        rows.iter().map(row_to_collector_health).collect()
     }
 }

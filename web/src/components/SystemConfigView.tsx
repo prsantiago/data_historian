@@ -1,17 +1,27 @@
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import {
   Asset,
+  CollectorHealth,
+  CollectorStatus,
   createAsset,
   DataType,
   deleteAsset,
   deleteTag,
   fetchAssets,
+  fetchCollectors,
   fetchTags,
   InterpolationMode,
   Tag,
   updateTag,
   upsertTag,
 } from "../api";
+import {
+  formatBytes,
+  formatCollectorStatus,
+  formatIngestionRate,
+  formatRelativeTimestamp,
+  summarizeCollectors,
+} from "../collectorHealth";
 
 interface SystemConfigViewProps {
   onMetadataChanged: () => void;
@@ -37,7 +47,20 @@ const EMPTY_ASSET_FORM: Asset = {
   asset_path: "",
 };
 
+function statusBadgeClass(status: CollectorStatus): string {
+  switch (status) {
+    case "Online":
+      return "border-emerald-700/60 bg-emerald-950/70 text-emerald-300";
+    case "ReplayingBacklog":
+      return "border-amber-700/60 bg-amber-950/70 text-amber-300";
+    case "Offline":
+      return "border-rose-700/60 bg-rose-950/70 text-rose-300";
+  }
+}
+
 export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
+  const [collectors, setCollectors] = useState<CollectorHealth[]>([]);
+  const [collectorsLoading, setCollectorsLoading] = useState(false);
   const [assets, setAssets] = useState<Asset[]>([]);
   const [tags, setTags] = useState<Tag[]>([]);
   const [tagFilter, setTagFilter] = useState("");
@@ -71,9 +94,32 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
     }
   }, []);
 
+  const loadCollectors = useCallback(async (showSpinner = false) => {
+    if (showSpinner) {
+      setCollectorsLoading(true);
+    }
+    try {
+      const loaded = await fetchCollectors();
+      setCollectors(loaded);
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "Failed to load Edge Collector health"
+      );
+    } finally {
+      if (showSpinner) {
+        setCollectorsLoading(false);
+      }
+    }
+  }, []);
+
   useEffect(() => {
     void loadMetadata();
-  }, [loadMetadata]);
+    void loadCollectors(true);
+    const interval = window.setInterval(() => {
+      void loadCollectors(false);
+    }, 3000);
+    return () => window.clearInterval(interval);
+  }, [loadMetadata, loadCollectors]);
 
   const handleSelectTagForEdit = (tag: Tag) => {
     setEditingTagId(tag.id);
@@ -227,6 +273,8 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
     );
   });
 
+  const collectorSummary = summarizeCollectors(collectors);
+
   return (
     <div data-testid="system-config-view" className="space-y-6">
       {error && (
@@ -239,6 +287,126 @@ export function SystemConfigView({ onMetadataChanged }: SystemConfigViewProps) {
           {statusMessage}
         </div>
       )}
+
+      {/* Edge Collector Health */}
+      <section
+        data-testid="collector-health-section"
+        className="space-y-3 rounded-lg border border-slate-800 bg-slate-900/60 p-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-slate-100">
+              Edge Collector Health
+            </h2>
+            <p className="text-xs text-slate-400">
+              {collectorSummary.total} registered Edge Collector
+              {collectorSummary.total === 1 ? "" : "s"} ·{" "}
+              {formatIngestionRate(collectorSummary.totalRate)} ·{" "}
+              {collectorSummary.totalBacklog.toLocaleString()} Backlog Sample
+              {collectorSummary.totalBacklog === 1 ? "" : "s"}
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="rounded border border-emerald-700/60 bg-emerald-950/50 px-2 py-0.5 text-emerald-300">
+              Online: {collectorSummary.online}
+            </span>
+            <span className="rounded border border-amber-700/60 bg-amber-950/50 px-2 py-0.5 text-amber-300">
+              Replaying Backlog: {collectorSummary.replaying}
+            </span>
+            <span className="rounded border border-rose-700/60 bg-rose-950/50 px-2 py-0.5 text-rose-300">
+              Offline: {collectorSummary.offline}
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadCollectors(true)}
+              disabled={collectorsLoading}
+              className="rounded border border-slate-700 bg-slate-800 px-2.5 py-0.5 text-xs text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+            >
+              {collectorsLoading ? "Refreshing..." : "Refresh"}
+            </button>
+          </div>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-slate-800 text-[11px] uppercase tracking-wider text-slate-400">
+                <th className="py-2 pr-3">Edge Collector</th>
+                <th className="py-2 pr-3">Status</th>
+                <th className="py-2 pr-3">OPC UA Source</th>
+                <th className="py-2 pr-3">Ingestion Rate</th>
+                <th className="py-2 pr-3">Store-and-Forward Backlog</th>
+                <th className="py-2 pr-3">Last ACK</th>
+                <th className="py-2 text-right">Last Heartbeat</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {collectors.map((collector) => (
+                <tr key={collector.collector_id} className="hover:bg-slate-800/40">
+                  <td className="py-2 pr-3 font-mono font-medium text-slate-100">
+                    {collector.collector_id}
+                  </td>
+                  <td className="py-2 pr-3">
+                    <span
+                      className={`inline-flex items-center rounded border px-2 py-0.5 text-[11px] font-medium ${statusBadgeClass(
+                        collector.status
+                      )}`}
+                    >
+                      {formatCollectorStatus(collector.status)}
+                    </span>
+                  </td>
+                  <td className="py-2 pr-3">
+                    <span
+                      className={
+                        collector.source_connected
+                          ? "text-emerald-300"
+                          : "text-rose-300"
+                      }
+                    >
+                      {collector.source_connected ? "Connected" : "Disconnected"}
+                    </span>
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-slate-200">
+                    {formatIngestionRate(collector.samples_per_sec)}
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-slate-200">
+                    <span>
+                      {collector.backlog_count.toLocaleString()} Samples
+                    </span>
+                    <span className="ml-1.5 text-[11px] text-slate-400">
+                      ({formatBytes(collector.buffer_disk_bytes)})
+                    </span>
+                    {collector.evicted_samples > 0 && (
+                      <span className="ml-2 rounded border border-amber-700/60 bg-amber-950/60 px-1.5 py-0.5 text-[10px] text-amber-300">
+                        {collector.evicted_samples.toLocaleString()} evicted
+                      </span>
+                    )}
+                  </td>
+                  <td
+                    className="py-2 pr-3 font-mono text-[11px] text-slate-300"
+                    title={collector.last_ack_at ?? "No batch acknowledged yet"}
+                  >
+                    {formatRelativeTimestamp(collector.last_ack_at)}
+                  </td>
+                  <td
+                    className="py-2 text-right font-mono text-[11px] text-slate-400"
+                    title={collector.last_heartbeat_at}
+                  >
+                    {formatRelativeTimestamp(collector.last_heartbeat_at)}
+                  </td>
+                </tr>
+              ))}
+              {!collectorsLoading && collectors.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="py-5 text-center text-slate-500">
+                    No Edge Collectors have reported health heartbeats yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         {/* Tag list */}

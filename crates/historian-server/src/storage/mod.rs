@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use shared::{Asset, QualityCode, QualitySpan, Sample, SeriesSummary, Tag, TagId};
+use shared::{Asset, CollectorHealth, QualityCode, QualitySpan, Sample, SeriesSummary, Tag, TagId};
 use thiserror::Error;
 
 /// Maximum representative Samples emitted per Downsampling Bucket for valid values (`First`, `Min`, `Max`, `Last`).
@@ -174,4 +174,10 @@ pub trait MetadataStore: Send + Sync {
     async fn get_tag(&self, tag_id: &str) -> Result<Option<Tag>, StorageError>;
     async fn list_tags(&self) -> Result<Vec<Tag>, StorageError>;
     async fn delete_tag(&self, tag_id: &str) -> Result<bool, StorageError>;
+
+    async fn upsert_collector_health(
+        &self,
+        health: &CollectorHealth,
+    ) -> Result<CollectorHealth, StorageError>;
+    async fn list_collector_health(&self) -> Result<Vec<CollectorHealth>, StorageError>;
 }

@@ -39,4 +39,9 @@ pub trait ProtocolDriver: Send + Sync {
         sample_tx: mpsc::Sender<Sample>,
         shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), DriverError>;
+
+    /// Report whether the underlying industrial protocol source is currently connected.
+    fn is_connected(&self) -> bool {
+        true
+    }
 }

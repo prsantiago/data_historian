@@ -16,6 +16,7 @@ use historian_server::{
     storage::{memory::InMemoryStore, MetadataStore, TimeSeriesStore},
 };
 use shared::{QualityCode, SampleValue};
+use tempfile::tempdir;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
@@ -74,6 +75,7 @@ async fn live_factory_sim_to_edge_collector_to_historian_server_streams_mixed_ty
         max_failed_keep_alive_count: 3,
     }));
 
+    let dir = tempdir().unwrap();
     let collector = EdgeCollector::new(
         CollectorConfig {
             collector_id: "opcua-e2e-collector".into(),
@@ -82,6 +84,8 @@ async fn live_factory_sim_to_edge_collector_to_historian_server_streams_mixed_ty
             batch_max_size: 20,
             batch_flush_interval: Duration::from_millis(40),
             tag_prefix: None,
+            buffer_path: dir.path().join("opcua-e2e.db"),
+            ..Default::default()
         },
         driver,
     )
@@ -187,6 +191,7 @@ async fn live_fault_injection_bypasses_deadband_and_preserves_quality_codes() {
         max_failed_keep_alive_count: 3,
     }));
 
+    let dir = tempdir().unwrap();
     let collector = EdgeCollector::new(
         CollectorConfig {
             collector_id: "opcua-fault-collector".into(),
@@ -195,6 +200,8 @@ async fn live_fault_injection_bypasses_deadband_and_preserves_quality_codes() {
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(30),
             tag_prefix: None,
+            buffer_path: dir.path().join("opcua-fault.db"),
+            ..Default::default()
         },
         driver,
     )
@@ -308,6 +315,7 @@ async fn opcua_driver_automatically_reconnects_after_source_drop_and_resumes_str
         max_failed_keep_alive_count: 2,
     }));
 
+    let dir = tempdir().unwrap();
     let collector = EdgeCollector::new(
         CollectorConfig {
             collector_id: "opcua-reconnect-collector".into(),
@@ -316,6 +324,8 @@ async fn opcua_driver_automatically_reconnects_after_source_drop_and_resumes_str
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(30),
             tag_prefix: None,
+            buffer_path: dir.path().join("opcua-reconnect.db"),
+            ..Default::default()
         },
         driver,
     )
@@ -414,6 +424,7 @@ async fn opcua_driver_survives_starting_before_opcua_server_is_online() {
         max_failed_keep_alive_count: 3,
     }));
 
+    let dir = tempdir().unwrap();
     let collector = EdgeCollector::new(
         CollectorConfig {
             collector_id: "opcua-early-boot-collector".into(),
@@ -422,6 +433,8 @@ async fn opcua_driver_survives_starting_before_opcua_server_is_online() {
             batch_max_size: 10,
             batch_flush_interval: Duration::from_millis(30),
             tag_prefix: None,
+            buffer_path: dir.path().join("opcua-early-boot.db"),
+            ..Default::default()
         },
         driver,
     )

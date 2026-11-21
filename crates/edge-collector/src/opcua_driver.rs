@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -50,11 +51,15 @@ impl Default for OpcUaDriverConfig {
 /// OPC UA Protocol Driver with automatic reconnect and exponential backoff.
 pub struct OpcUaDriver {
     config: OpcUaDriverConfig,
+    connected: Arc<AtomicBool>,
 }
 
 impl OpcUaDriver {
     pub fn new(config: OpcUaDriverConfig) -> Self {
-        Self { config }
+        Self {
+            config,
+            connected: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     async fn connect_session(
@@ -84,27 +89,33 @@ impl OpcUaDriver {
             .map_err(|e| format!("OPC UA connect failed: {e}"))?;
 
         let endpoint = self.config.endpoint_url.clone();
+        let connected = self.connected.clone();
         let ev_task = tokio::spawn(async move {
             let stream = event_loop.enter();
             tokio::pin!(stream);
             while let Ok(Some(event)) = stream.try_next().await {
                 match event {
                     SessionPollResult::ConnectionLost(code) => {
+                        connected.store(false, Ordering::SeqCst);
                         warn!(endpoint = %endpoint, status = %code, "OPC UA connection lost");
                     }
                     SessionPollResult::ReconnectFailed(code) => {
+                        connected.store(false, Ordering::SeqCst);
                         warn!(endpoint = %endpoint, status = %code, "OPC UA reconnect attempt failed");
                     }
                     SessionPollResult::Reconnected(mode) => {
+                        connected.store(true, Ordering::SeqCst);
                         info!(endpoint = %endpoint, ?mode, "OPC UA session reconnected");
                     }
                     _ => {}
                 }
             }
+            connected.store(false, Ordering::SeqCst);
             debug!(endpoint = %endpoint, "OPC UA session event loop exited");
         });
 
         session.wait_for_connection().await;
+        self.connected.store(true, Ordering::SeqCst);
         Ok((session, ev_task))
     }
 
@@ -180,6 +191,10 @@ impl OpcUaDriver {
 
 #[async_trait]
 impl ProtocolDriver for OpcUaDriver {
+    fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::SeqCst)
+    }
+
     async fn run(
         &self,
         mut subscriptions_rx: watch::Receiver<Vec<TagSubscription>>,

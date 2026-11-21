@@ -2,7 +2,10 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use historian_server::storage::{
     memory::InMemoryStore, timescale::TimescaleStore, MetadataStore, StorageError, TimeSeriesStore,
 };
-use shared::{Asset, DataType, InterpolationMode, QualityCode, Sample, SampleValue, Tag};
+use shared::{
+    Asset, CollectorHealth, CollectorStatus, DataType, InterpolationMode, QualityCode, Sample,
+    SampleValue, Tag,
+};
 
 fn sample_float(tag_id: &str, ts: DateTime<Utc>, val: f64, quality: QualityCode) -> Sample {
     Sample {
@@ -479,6 +482,49 @@ async fn run_metadata_tag_contract<S: MetadataStore>(store: &S, tag_id: &str) {
     assert!(!store.delete_tag(tag_id).await.unwrap());
 }
 
+async fn run_collector_health_contract<S: MetadataStore>(store: &S, collector_id: &str) {
+    let t0 = Utc.with_ymd_and_hms(2026, 2, 1, 10, 0, 0).unwrap();
+    let initial = CollectorHealth {
+        collector_id: collector_id.to_string(),
+        status: CollectorStatus::ReplayingBacklog,
+        samples_per_sec: 42.5,
+        backlog_count: 120,
+        buffer_disk_bytes: 65_536,
+        source_connected: true,
+        last_ack_at: Some(t0),
+        last_heartbeat_at: t0,
+        evicted_samples: 3,
+    };
+
+    let saved = store.upsert_collector_health(&initial).await.unwrap();
+    assert_eq!(saved, initial);
+
+    let list = store.list_collector_health().await.unwrap();
+    let found = list
+        .iter()
+        .find(|c| c.collector_id == collector_id)
+        .expect("collector health should be listed");
+    assert_eq!(found, &initial);
+
+    let updated = CollectorHealth {
+        status: CollectorStatus::Online,
+        backlog_count: 0,
+        samples_per_sec: 15.0,
+        last_heartbeat_at: t0 + Duration::seconds(5),
+        ..initial
+    };
+    let saved_updated = store.upsert_collector_health(&updated).await.unwrap();
+    assert_eq!(saved_updated, updated);
+
+    let list_after = store.list_collector_health().await.unwrap();
+    let found_after = list_after
+        .iter()
+        .find(|c| c.collector_id == collector_id)
+        .expect("updated collector health should be listed");
+    assert_eq!(found_after.status, CollectorStatus::Online);
+    assert_eq!(found_after.backlog_count, 0);
+}
+
 async fn run_downsampling_buckets_contract<S: TimeSeriesStore>(store: &S, tag_id: &str) {
     // 3-day window at 10-minute cadence = 433 Samples (t0..=t0+72h)
     let t0 = Utc.with_ymd_and_hms(2026, 3, 1, 0, 0, 0).unwrap();
@@ -597,6 +643,7 @@ async fn in_memory_storage_contract() {
     run_downsampling_buckets_contract(&store, "tag-downsample").await;
     run_metadata_asset_crud_and_integrity_contract(&store, "mem").await;
     run_metadata_tag_contract(&store, "tag-meta").await;
+    run_collector_health_contract(&store, "collector-mem-1").await;
 }
 
 #[tokio::test]
@@ -635,4 +682,5 @@ async fn timescale_storage_contract() {
     run_downsampling_buckets_contract(&store, &format!("ts-downsample-{run_id}")).await;
     run_metadata_asset_crud_and_integrity_contract(&store, &format!("ts-{run_id}")).await;
     run_metadata_tag_contract(&store, &format!("ts-meta-{run_id}")).await;
+    run_collector_health_contract(&store, &format!("collector-ts-{run_id}")).await;
 }
