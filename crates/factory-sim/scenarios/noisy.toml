@@ -1,0 +1,10 @@
+# Noisy signals: elevated sensor jitter and frequent sharp pressure/vibration spikes.
+name = "noisy"
+tags = 16
+rate_ms = 250
+seed = 101
+jitter_scale = 3.0
+chaos_rate = 0.02
+failure_rate = 0.01
+spike_rate = 0.12
+drop_rate = 0.0
