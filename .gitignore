@@ -1,0 +1,20 @@
+# Rust
+/target
+Cargo.lock
+
+# Node / Web
+/web/node_modules
+/web/dist
+/web/.vite
+/web/playwright-report
+/web/test-results
+
+# Env & local data
+.env
+.env.local
+*.db
+*.db-shm
+*.db-wal
+
+# OS
+.DS_Store

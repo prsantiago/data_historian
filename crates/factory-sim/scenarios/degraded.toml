@@ -1,0 +1,10 @@
+# Degraded sensors: frequent Bad/Uncertain Quality Codes and communication drops.
+name = "degraded"
+tags = 12
+rate_ms = 500
+seed = 777
+jitter_scale = 1.5
+fault_rate = 0.05
+failure_rate = 0.18
+spike_rate = 0.04
+drop_rate = 0.08
