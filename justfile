@@ -24,24 +24,87 @@ dev:
         npm --prefix web install
     fi
     cargo build -p historian-server -p factory-sim -p edge-collector
-    trap 'kill 0' INT TERM EXIT
+    PIDS=()
+    kill_tree() {
+        local sig="$1" pid="$2" child
+        for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+            kill_tree "$sig" "$child"
+        done
+        kill "-$sig" "$pid" 2>/dev/null || true
+    }
+    cleanup() {
+        local status=$?
+        trap - INT TERM EXIT
+        local pid
+        for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+            kill_tree TERM "$pid"
+        done
+        for _ in $(seq 1 20); do
+            local alive=0
+            for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                    alive=1
+                    kill_tree TERM "$pid"
+                fi
+            done
+            [ "$alive" -eq 0 ] && break
+            sleep 0.1
+        done
+        for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+            kill_tree KILL "$pid"
+        done
+        wait 2>/dev/null || true
+        exit "$status"
+    }
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap cleanup EXIT
+
     HISTORIAN_URL="http://${HISTORIAN_BIND_ADDR}"
     RUST_LOG="${RUST_LOG:-info,historian_server=debug}" ./target/debug/historian-server &
     SERVER_PID=$!
+    PIDS+=("$SERVER_PID")
+
+    server_ready=0
     for _ in $(seq 1 40); do
+        if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+            echo "error: historian-server exited before becoming healthy" >&2
+            exit 1
+        fi
         if curl -sf "${HISTORIAN_URL}/api/v1/health" >/dev/null; then
+            server_ready=1
             break
         fi
         sleep 0.25
     done
+    if [ "$server_ready" -ne 1 ]; then
+        echo "error: historian-server did not become healthy at ${HISTORIAN_URL}/api/v1/health" >&2
+        exit 1
+    fi
+
     ./target/debug/factory-sim seed --duration 1h --historian-url "${HISTORIAN_URL}"
     RUST_LOG="${RUST_LOG:-info,factory_sim=info,opcua=warn}" ./target/debug/factory-sim run < /dev/null &
     SIM_PID=$!
+    PIDS+=("$SIM_PID")
     RUST_LOG="${RUST_LOG:-info,edge_collector=debug}" ./target/debug/edge-collector --historian-url "${HISTORIAN_URL}" &
     COLLECTOR_PID=$!
+    PIDS+=("$COLLECTOR_PID")
     npm --prefix web run dev &
     WEB_PID=$!
-    wait -n "$SERVER_PID" "$SIM_PID" "$COLLECTOR_PID" "$WEB_PID"
+    PIDS+=("$WEB_PID")
+
+    # Bash 3.2 (macOS /bin/bash) does not support `wait -n`; monitor tracked PIDs portably.
+    while true; do
+        for pid in "${PIDS[@]}"; do
+            if ! kill -0 "$pid" 2>/dev/null; then
+                wait "$pid"
+                exit $?
+            fi
+        done
+        sleep 0.25 &
+        SLEEP_PID=$!
+        wait "$SLEEP_PID"
+    done
 
 # Run fast workspace tests (in-memory storage contract + HTTP seam tests, no Docker required)
 test:
